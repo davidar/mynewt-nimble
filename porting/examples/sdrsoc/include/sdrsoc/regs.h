@@ -102,6 +102,22 @@
 #define MG_AES_RESULT0      0x7030  /* R: RESULT0..3 at 0x7030..0x703C (0 while not VALID) */
 #define MG_AES_SIZE         0x40
 
+/* ---- SocFrames: the SoC's frame path to the board's USB network interface (CDC-NCM), on images built with it.
+ * Frames in both directions are words of "2 zero bytes, then the Ethernet frame". The page reads 0
+ * on SoCs without it (test MG_X_NET_ID). ------------------------------------------------------------------------ */
+#define MG_X_NET_ID         0x8000  /* R: 0x6D674E31 "mgN1" */
+#define   MG_X_NET_ID_VALUE   0x6D674E31u
+#define MG_X_NET_RX_STAT    0x8004  /* R: [31] frame ready, [30] discarding a released frame's rest, [15:0] length */
+#define MG_X_NET_RX_DATA    0x8008  /* R: next word of the ready frame (pops; 0 past its end) */
+#define MG_X_NET_RX_DONE    0x800C  /* W: release the ready frame (unread words are discarded) */
+#define MG_X_NET_RX_OVF     0x8010  /* R: [15:0] frames dropped for room, as counted when the ready one was stored */
+#define MG_X_NET_TX_DATA    0x8014  /* W: one word of the outgoing frame */
+#define MG_X_NET_TX_SPACE   0x8018  /* R: [31] a commit is possible, [15:0] free words */
+#define MG_X_NET_TX_COMMIT  0x801C  /* W: [15:0] length: the words since the last commit become a frame (checked) */
+#define MG_X_NET_COUNT      0x8020  /* R: [15:0] frames released, [31:16] frames committed (accepted) */
+#define MG_X_NET_TX_REJ     0x8024  /* R: [15:0] commits rejected */
+#define   MG_X_IRQ_NET_RX     (1u << 7)   /* MG_IRQ_PEND: level, a frame is ready */
+
 /* ---- radio gateware constants mirrored here ------------------------------------------------------------- */
 #define MG_OP_BLE_SLOT      0x12
 #define MG_OP_BLE_PUSH3     0x15

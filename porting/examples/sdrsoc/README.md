@@ -15,7 +15,7 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 | `nimble/drivers/sdrsoc/` | the PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `pkg.yml`, `syscfg.yml` (`MG_AES_HW`) |
 | `porting/npl/bare/` | a single-thread, interrupt-driven NPL with no RTOS; its README says what it does and does not provide |
 | `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), plus the vendor commands 0xFFF0-0xFFF2 |
-| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
+| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
 No NimBLE file outside these directories is modified. The port was written against commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa` (NimBLE 1.11.0-rc1, Core 5.4).
@@ -36,6 +36,8 @@ tests check this header against the gateware's register table, so change the two
 | transmit results | 0x5000-0x5004 | the timed transmitter's outcome per frame (sent, late, preempted, ...) |
 | RNG | 0x6000 | random bytes |
 | AES-128 | 0x7000-0x703C | one-block AES-128 encryption: 15 clocks per key expansion, 53 per block |
+| network frames | 0x8000-0x8024 | optional: Ethernet frames to and from the board's USB network interface |
+| network frames | 0x8000-0x8024 | optional: Ethernet frames to and from the board's USB network interface |
 
 Interrupts on the external line, bit by bit:
 
@@ -353,7 +355,15 @@ Board identity is a set of build options, all empty by default so the tree carri
 
 ```
 make rv32 PUBLIC_ADDR=0x02AABBCCDDEE                  # public BD_ADDR at boot (else the host sets it with 0xFFF0)
+make rv32 NET_MAC=0x02,0,0,0,0,1 NET_ULA=0xfd,0x12,0x34,0x56,0x78,0x9a,0,0   # the network page's addresses
 ```
+
+## Network page
+
+On a SoC built with the frame path to the board's USB network interface (`MG_X_NET_*`), `src/mg_net.c` makes the
+board plug and play over IPv6: router advertisements every 4 s (router lifetime 0, so never a default router)
+carrying the ULA prefix `MG_NET_ULA_PREFIX`, answers to router solicitations, and neighbour discovery and echo for
+`<prefix>::1`. It runs on the link layer's event queue with static buffers only. Without the page it stays off.
 
 ## Limits
 

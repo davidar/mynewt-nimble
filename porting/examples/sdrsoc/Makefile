@@ -11,9 +11,12 @@
 #   make air-test  two native builds on a simulated air (test/airsim.py): a Bumble central connects to a Bumble
 #                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble)
 # CFG: the syscfg overrides (default cfg/syscfg.yml); another file gives a variant build, e.g. for footprints
+# NET_DEFS: e.g. -DMG_NET_RA_PERIOD_US=5000 for a short-period RA build (simulation; src/mg_net.c)
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
 #   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
 #                vendor command 0xFFF0, hci_mbox.c)
+#   NET_MAC      the SoC's Ethernet address, six bytes, e.g. 0x02,0x00,0x00,0x00,0x00,0x01 (src/mg_net.c)
+#   NET_ULA      the /64 ULA prefix the RA sender advertises, eight bytes, e.g. 0xfd,0x12,0x34,0x56,0x78,0x9a,0,0
 # NIMBLE is the root of this mynewt-nimble tree. Build products go to OUT; delete it by hand to start over.
 # EX = this example's directory, from the Makefile's own path, so `make -f <path>/Makefile` works from anywhere.
 EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -36,13 +39,15 @@ NIMBLE_SRC := $(wildcard $(NIMBLE)/nimble/controller/src/*.c) \
 	$(NIMBLE)/nimble/transport/common/hci_h4/src/hci_h4.c \
 	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
-	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/main.c
+	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/main.c
 
 INC = -I$(EX)/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
 	-I$(NIMBLE)/nimble/transport/common/hci_h4/include -I$(NIMBLE)/porting/nimble/include
 ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLIC_ADDR))
-CFLAGS_COMMON = $(ID_DEFS) -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+ID_DEFS       += $(if $(NET_MAC),-DMG_NET_MAC='$(NET_MAC)')
+ID_DEFS       += $(if $(NET_ULA),-DMG_NET_ULA_PREFIX='$(NET_ULA)')
+CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW

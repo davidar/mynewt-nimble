@@ -5,6 +5,7 @@
 #include "os/os_cputime.h"
 #include "nimble/transport.h"
 #include "sdrsoc/arch.h"
+#include "sdrsoc/net.h"
 
 extern void os_mempool_module_init(void);
 extern void os_msys_init(void);
@@ -22,6 +23,7 @@ int main(void)
     ble_transport_init();
     ble_transport_hs_init();
     ble_transport_ll_init();
+    mg_net_init();              /* RA sender etc. on a network-capable SoC (src/mg_net.c); off without SocFrames */
     ble_ll_task(NULL);          /* ble_phy_init, then the LL event loop; never returns */
     return 0;
 }
@@ -34,4 +36,5 @@ void mg_ext_isr(void)
     if (pend & MG_IRQ_RX_WFR) ble_phy_isr_rx_wfr();
     if (pend & MG_IRQ_TX_RES) ble_phy_isr_tx_res();
     if (pend & (MG_IRQ_MBOX_RX | MG_IRQ_MBOX_TX)) hci_mbox_isr();
+    if (pend & MG_X_IRQ_NET_RX) mg_net_isr();
 }
