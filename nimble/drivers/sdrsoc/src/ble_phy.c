@@ -31,6 +31,7 @@
 #include "controller/ble_ll.h"
 #include "controller/ble_ll_conn.h"
 #include "ble/mg_txpwr.h"
+#include "ble/mg_rpa.h"
 #include "sdrsoc/arch.h"
 #include "ble_ccm.h"
 
@@ -762,6 +763,7 @@ void ble_phy_isr_rx_end(void)
         }
     }
     txo.await = 0;
+    mg_rpa_rx(b, (st & (1u << 4)) && p.aa == AA_ADV);     /* LL privacy: resolved on demand (ble_hw.c) */
     ble_ll_rx_early_end(b, &p.rxhdr);
     p.trans = BLE_PHY_TRANSITION_NONE;
     if (ble_ll_rx_end(b, &p.rxhdr) < 0) {
@@ -994,8 +996,8 @@ uint8_t mg_txpwr_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *o
 
 void ble_phy_rfclk_enable(void) {}
 void ble_phy_rfclk_disable(void) {}
-void ble_phy_resolv_list_enable(void) {}
-void ble_phy_resolv_list_disable(void) {}
+void ble_phy_resolv_list_enable(void) { mg_rpa_enable(1); }
+void ble_phy_resolv_list_disable(void) { mg_rpa_enable(0); }
 
 #if MYNEWT_VAL(BLE_LL_CFG_FEAT_LE_ENCRYPTION)
 void ble_phy_encrypt_enable(const uint8_t *key)

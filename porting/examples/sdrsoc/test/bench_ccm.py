@@ -123,4 +123,5 @@ def main():
                           f"  cycles ~{c:6} = {c / 120:6.1f} us at 120 MHz{ok}")
 
 
-main()
+if __name__ == "__main__":
+    main()

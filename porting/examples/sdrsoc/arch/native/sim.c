@@ -3,7 +3,8 @@
  * a simulated machine. Time is the host's monotonic clock. The mailbox is stdin (H4 bytes from the host) and
  * stdout (H4 bytes to the host). The radio model records every command word (trace on stderr with MG_TRACE=1),
  * completes timed frames (BLE_AT) with SENT + DONE results at the right time, and closes receive windows with
- * RX_WFR; it never receives a frame (an air model is a Verilator SoC simulation's job). */
+ * RX_WFR. It receives only frames a test injects (MG_RX_INJECT below); an air model is a Verilator SoC
+ * simulation's job. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +32,18 @@ static unsigned push_bytes;
 static uint32_t txr_fifo[16][2]; static int txr_h, txr_t;
 static uint32_t ncmd;
 
+/* injected receptions, for tests: MG_RX_INJECT = comma-separated hex PDUs (header byte, length byte, payload), each
+ * captured with a good CRC, one every MG_RX_INJECT_MS (default 10) in turn, whenever the capture block is armed free
+ * running (scanning) on an advertising-channel slot (RF 0 or 12). Windowed captures (a reply after our own TX) get
+ * nothing, so a test only drives the LL's scanner. */
+#define INJ_MAX 8
+static uint8_t inj[INJ_MAX][MG_RXC_BUF_LEN];
+static unsigned inj_len[INJ_MAX], inj_n, inj_k;
+static uint32_t inj_next_us, inj_period_us;
+static uint8_t rxc_buf[MG_RXC_BUF_LEN];
+static unsigned rxc_n;
+static uint32_t rxc_sof, rxc_eof;
+
 static uint64_t ns_now(void)
 {
     struct timespec ts;
@@ -47,6 +60,44 @@ static void txr_push(uint32_t T, uint32_t st)
     txr_fifo[txr_t & 15][0] = T;
     txr_fifo[txr_t & 15][1] = st;
     txr_t++;
+}
+
+static void inj_init(void)
+{
+    const char *e = getenv("MG_RX_INJECT");
+    inj_period_us = (getenv("MG_RX_INJECT_MS") ? (uint32_t)atoi(getenv("MG_RX_INJECT_MS")) : 10u) * 1000u;
+    for (; e && *e && inj_n < INJ_MAX; inj_n++) {
+        unsigned n = 0, v;
+        while (n < MG_RXC_BUF_LEN && e[0] && e[0] != ',' && sscanf(e, "%2x", &v) == 1) {
+            inj[inj_n][n++] = (uint8_t)v;
+            e += 2;
+        }
+        inj_len[inj_n] = n;
+        e += strcspn(e, ",");
+        if (*e == ',') e++;
+    }
+}
+
+static int inj_due(void)
+{
+    unsigned slot = (rxc_ctrl >> 8) & 31;
+    return inj_n && rxc_state == 1 && !(rxc_ctrl & (1u << 16)) && (slot == 0 || slot == 12) &&
+           (int32_t)(us_now() - inj_next_us) >= 0;
+}
+
+static void inj_deliver(void)
+{
+    unsigned k = inj_k++ % inj_n;
+    memcpy(rxc_buf, inj[k], inj_len[k]);
+    rxc_n = inj_len[k];
+    rxc_eof = stamp_of_samples(samples());
+    rxc_sof = (rxc_eof - (rxc_n + 3) * 8 * 60) & 0xFFFFFF;    /* SOF after preamble + AA; EOF after the CRC */
+    rxc_state = 3;
+    irq_latch |= MG_IRQ_RX_HDR | MG_IRQ_RX_END;
+    inj_next_us = us_now() + inj_period_us;
+    if (trace) {
+        fprintf(stderr, "[%10u us] rx inject %u: %u bytes\n", us_now(), k, rxc_n);
+    }
 }
 
 static void radio_cmd(uint32_t w)
@@ -101,6 +152,10 @@ static uint32_t pending(void)
         txr_push(tx.T, MG_ST_DONE << 16);
     }
     if (txr_h != txr_t) p |= MG_IRQ_TX_RES;
+    if (inj_due()) {
+        inj_deliver();
+        p |= irq_latch & (MG_IRQ_RX_HDR | MG_IRQ_RX_END);
+    }
     if (rxc_state == 1 && (rxc_ctrl & (1u << 16))) {
         uint32_t now = stamp_of_samples(samples());
         if (((now - rxc_close) & 0xFFFFFF) < (1u << 23)) {
@@ -183,13 +238,24 @@ uint32_t mg_rd(uint32_t off)
     case MG_MBX_RX_LEVEL: return (uint32_t)(rxt - rxh);
     case MG_MBX_TX_SPACE: return 1024;
     case MG_CMD_SPACE: return 16;
-    case MG_RXC_STATUS: return rxc_state;
+    case MG_RXC_STATUS: return rxc_state | (rxc_state == 3 ? 1u << 4 : 0) | rxc_n << 8;
+    case MG_RXC_SOF: return rxc_sof;
+    case MG_RXC_EOF: return rxc_eof;
+    case MG_RXC_RSSI: return 100;
     case MG_TXR_POP:
         if (txr_h == txr_t) return 0;
         { uint32_t v = (1u << 31) | txr_fifo[txr_h & 15][1]; return v; }
     case MG_TXR_T: { uint32_t T = txr_fifo[txr_h & 15][0]; txr_h++; return T; }
     case MG_RNG: return (1u << 31) | (uint32_t)(rand() & 0xFF);
-    default: return 0;
+    default:
+        if (off >= MG_RXC_BUF && off < MG_RXC_BUF + MG_RXC_BUF_LEN) {     /* little-endian bytes from off */
+            uint32_t v = 0;
+            for (unsigned j = 0; j < 4 && off - MG_RXC_BUF + j < MG_RXC_BUF_LEN; j++) {
+                v |= (uint32_t)rxc_buf[off - MG_RXC_BUF + j] << (8 * j);
+            }
+            return v;
+        }
+        return 0;
     }
 }
 
@@ -240,6 +306,10 @@ void mg_wfi(void)
         d = d / 60 + 1;
         if (d < wait_us) wait_us = d < 0 ? 0 : d;
     }
+    if (inj_n && rxc_state == 1) {
+        int32_t d = (int32_t)(inj_next_us - now);
+        if (d < wait_us) wait_us = d < 0 ? 0 : d;
+    }
     if (pending() & irq_en & ~MG_IRQ_MBOX_TX) {
         return;
     }
@@ -258,6 +328,7 @@ void mg_arch_init(void)
 {
     t0 = ns_now();
     trace = getenv("MG_TRACE") != NULL;
+    inj_init();
     irq_on = 1;
 }
 

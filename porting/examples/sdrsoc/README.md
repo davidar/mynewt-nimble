@@ -177,6 +177,34 @@ its real ISRs (both rules, both roles, the not-counted cases, the 0xFFF1 reply; 
 vendor commands and the attenuation in each `BLE_SET` (advertising at the 0xFC02 level, latched at Set Advertising
 Parameters), with and without the scale (`--no-txscale`).
 
+## LL privacy
+
+The controller keeps a resolving list (`BLE_LL_CFG_FEAT_LL_PRIVACY` 1, `BLE_LL_RESOLV_LIST_SIZE` 8): LE Add /
+Remove Device To / From Resolving List, Clear, Read Size, Read Local / Peer RPA, Set Address Resolution Enable,
+Set RPA Timeout and Set Privacy Mode are NimBLE's own code, as are own-RPA generation (from the local IRK, rotated
+on the RPA timeout) and the use of resolved identities in the scan filters, initiator and advertiser.
+
+What NimBLE needs from the port is the nRF AAR's job: the index of the IRK that resolves the received PDU's first
+address (AdvA, or ScanA / InitA in SCAN_REQ / CONNECT_IND), asked from the LL's RX-end handlers through
+`ble_hw_resolv_list_match()`. Here that is software (`ble_hw.c`, `include/ble/mg_rpa.h`):
+
+- `ble_phy_isr_rx_end` offers each good-CRC frame on the advertising access address (`mg_rpa_rx`). Only a random
+  address (TxAdd) with the RPA mark (top bits 01) is kept, and only while the LL has resolution switched on
+  (`ble_phy_resolv_list_enable`) and the list holds a peer IRK.
+- The address is resolved on the LL's first `match()` for that frame: ah(IRK, prand) for each IRK on the list,
+  one AES-128 block each on the SoC's AES block (`aes128_encrypt`, key reloaded per IRK).
+- The answer, hit or miss, goes into a 16-entry cache keyed by the address (`MG_RPA_CACHE_SIZE`), so an RPA heard
+  again (the next advertising channel, the next event) costs a lookup. Misses matter most: most RPAs nearby
+  are phones that are not on the list. Any list change empties the cache.
+- The driver's IRK list follows the LL's order (entries with a peer IRK first), so an index names the same entry
+  in both.
+
+`make smoke` runs `test/privacy_smoke.py`: the resolving list commands, local RPAs checked against `cryptography`,
+and resolution of ADV_INDs injected into the simulated SoC's capture block (`MG_RX_INJECT`, `arch/native/sim.c`):
+the Core specification's ah() sample RPA reported as its public identity, a stranger's RPA and a static address
+as on air, network and device privacy modes, and our own advertising from a rotating RPA. `make rpa-bench` checks
+the driver's list on the RV32 simulator, software and AES-block builds, and prints the cost per frame.
+
 ## Timing budget
 
 | measurement | value | how it was measured |
@@ -186,8 +214,12 @@ Parameters), with and without the scale (`--no-txscale`).
 | CCM of a 27-byte PDU on the AES block | about 16 us | instruction-set simulation of this code with the block's measured latencies |
 | CCM of a 27-byte PDU in software | about 93 us | the same simulator, software AES with caches |
 | CCM of a 251-byte PDU on the AES block | about 68 us | the same simulator |
+| resolving a new RPA against 1 / 8 IRKs on the AES block | about 8 / 37 us | the same simulator (`make rpa-bench`) |
+| the same RPA again (cache hit) / an address that is not an RPA | about 2.3 / 0.9 us | the same simulator |
 
 Software CCM leaves too little of the T_IFS budget for an encrypted reply, which is why the AES block exists.
+A new RPA against a full list (8 IRKs) adds about 37 us before a SCAN_REQ or CONNECT_IND is armed, inside the
+150 us T_IFS together with the 25.6 us above; software AES would need about 97 us for the same.
 `XCVR_PROC_DELAY_USECS` is 400 us, the lead the scheduler gives the PHY before an event.
 
 ## What has run on air
@@ -209,9 +241,11 @@ Native, against the simulated SoC:
 ```
 make native
 make smoke          # HCI bring-up, LE Encrypt against the cryptography package, advertising and scanning,
-                    # transmit power (vendor commands, BLE_SET attenuation), also against an image without the scale
+                    # transmit power (vendor commands, BLE_SET attenuation), also against an image without the scale,
+                    # and LL privacy against injected advertising PDUs
 make txpwr-test     # the per-connection transmit power policy, the driver with the LL stubbed
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
+make rpa-bench      # the resolving list on the RV32 simulator: checks and cycles per frame (after make rv32)
 ```
 
 For the soft core, with `gcc-riscv64-unknown-elf` 14.2.0 and `picolibc-riscv64-unknown-elf` 1.8.10 (Debian
@@ -227,8 +261,8 @@ it also works as `make -f <tree>/porting/examples/sdrsoc/Makefile rv32` from any
 a submodule of another project. `NIMBLE` defaults to the root of the tree the Makefile is in, and `OUT` to `build/`
 next to the Makefile. Both can be overridden, for example `OUT=/path/to/out`.
 
-The default rv32 build is 52,422 bytes of text, 94 of data and 23,498 of bss including a 4 KB stack: about
-75 KB of the 256 KB RAM. `__FILE__` strings in assert messages are recorded relative to the tree root through
+The default rv32 build is 57,946 bytes of text, 98 of data and 24,354 of bss including a 4 KB stack: about
+80 KB of the 256 KB RAM (LL privacy added 5,524 bytes of text and 856 of bss). `__FILE__` strings in assert messages are recorded relative to the tree root through
 `PREFIX_MAP`, so the image does not depend on where the tree is checked out.
 
 Board identity is a set of build options, all empty by default so the tree carries no board's addresses:
@@ -243,7 +277,8 @@ make rv32 PUBLIC_ADDR=0x02AABBCCDDEE                  # public BD_ADDR at boot (
 - Data channels 27-36 and advertising channel 39 are outside the radio window. As central the host should mask
   those channels. As peripheral about a quarter of connection events are missed when the central uses them.
 - LE 1M only. No 2M, Coded PHY, extended or periodic advertising, ISO, or channel sounding.
-- No LL privacy yet (no resolvable private address resolution in the PHY).
+- LL privacy covers legacy advertising PDUs only (extended advertising is off). The resolving list is
+  checked in simulation only; no private-address peer has been resolved on air yet.
 - The RNG is a ring-oscillator TRNG with von Neumann debiasing and SP 800-90B health tests in the fabric. Its
   min-entropy is still to be measured on the board, and there is no DRBG conditioner in firmware yet.
 - RSSI is a straight-line fit of the host's calibration (see "Transmit power"); the host re-sends it per gain.

@@ -3,7 +3,9 @@
 #   make native   host build with the simulated SoC (arch/native), to run the controller against an HCI host
 #   make rv32     bare-metal RV32IMC image for the SoC (arch/rv32), sizes printed
 #   make test     CCM cross-check against the `cryptography` package, software and AES-block (modelled) paths
-#   make smoke    HCI smoke test of the native build (needs `make native` and the `cryptography` package)
+#   make smoke    HCI smoke test of the native build (needs `make native` and the `cryptography` package), and LL
+#                 privacy against injected advertising PDUs (test/privacy_smoke.py)
+#   make rpa-bench  the resolving list on RV32IM (tools/rv32sim.py): checks and cycles per PDU (needs `make rv32`)
 #   make txpwr-test  unit test of the per-connection transmit power policy (ble_phy.c with the LL stubbed)
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
 #   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
@@ -42,7 +44,7 @@ ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke txpwr-test check-nimble
+.PHONY: native rv32 test smoke txpwr-test rpa-bench check-nimble
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -88,9 +90,13 @@ test:
 
 txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O1 -g -DMG_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) \
-	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c
+	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c
 	$(OUT)/txpwr_test
 
 smoke:
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll --no-txscale
+	$(PYTHON) -I $(EX)/test/privacy_smoke.py $(OUT)/native/sdrsoc-ll
+
+rpa-bench:
+	$(PYTHON) -I $(EX)/test/rpa_bench.py $(OUT)

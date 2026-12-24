@@ -53,6 +53,13 @@ syscfg.defs:
             Frames heard from a peer (good CRC) before the policy attenuates its connection.
         value: 4
 
+    # LL privacy (src/ble_hw.c, include/ble/mg_rpa.h): the resolving list is software, one AES block per IRK
+    MG_RPA_CACHE_SIZE:
+        description: >
+            Addresses remembered with their resolution (a list index, or on no IRK), so an RPA heard again costs a
+            lookup instead of an AES block per IRK. Emptied whenever the resolving list changes. 8 bytes each.
+        value: 16
+
     # The miss rule, counted in connection events (never in time): an event is missed when the peer's NESN asks for a
     # frame of ours again (NACK), the one sign that the PEER lost us. An empty reply window is not a miss for the
     # penalty: against a test peripheral 23 % of windows read empty at every attenuation 0-30 dB against 6 NACKs in 27,000
