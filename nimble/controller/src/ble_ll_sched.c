@@ -140,15 +140,73 @@ ble_ll_sched_check_overlap(struct ble_ll_sched_item *sch1,
            LL_TMR_GT(sch2->end_time, sch1->start_time);
 }
 
+/* Tells the owner of a scheduling item that it will not run (preempted or
+ * kept off the air), so it can move on to its next event.
+ */
+static void
+ble_ll_sched_drop(struct ble_ll_sched_item *sch)
+{
+#if MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL) || MYNEWT_VAL(BLE_LL_ROLE_CENTRAL)
+    struct ble_ll_conn_sm *connsm;
+#endif
+
+    switch (sch->sched_type) {
+#if MYNEWT_VAL(BLE_LL_ROLE_CENTRAL) || MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL)
+    case BLE_LL_SCHED_TYPE_CONN:
+        connsm = (struct ble_ll_conn_sm *)sch->cb_arg;
+        ble_ll_event_add(&connsm->conn_ev_end);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_ROLE_BROADCASTER)
+    case BLE_LL_SCHED_TYPE_ADV:
+        ble_ll_adv_preempted(sch->cb_arg);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_EXT_ADV) && MYNEWT_VAL(BLE_LL_ROLE_OBSERVER)
+    case BLE_LL_SCHED_TYPE_SCAN_AUX:
+        ble_ll_scan_aux_break(sch->cb_arg);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_PERIODIC_ADV)
+#if MYNEWT_VAL(BLE_LL_ROLE_BROADCASTER)
+    case BLE_LL_SCHED_TYPE_PERIODIC:
+        ble_ll_adv_periodic_rmvd_from_sched(sch->cb_arg);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_EXT_ADV) && MYNEWT_VAL(BLE_LL_ROLE_OBSERVER)
+    case BLE_LL_SCHED_TYPE_SYNC:
+        ble_ll_sync_rmvd_from_sched(sch->cb_arg);
+        break;
+#endif
+#endif
+#if MYNEWT_VAL(BLE_LL_ISO_BROADCASTER)
+    case BLE_LL_SCHED_TYPE_BIG:
+        /* FIXME sometimes it may be useful to preempt... */
+        BLE_LL_ASSERT(0);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_EXT)
+    case BLE_LL_SCHED_TYPE_EXTERNAL:
+        ble_ll_ext_sched_removed(sch);
+        break;
+#endif
+#if MYNEWT_VAL(BLE_LL_ISO_BROADCAST_SYNC)
+    case BLE_LL_SCHED_TYPE_BIG_SYNC:
+        ble_ll_iso_big_sync_rmvd_from_sched(sch->cb_arg);
+        break;
+#endif
+    default:
+        BLE_LL_ASSERT(0);
+        break;
+    }
+}
+
 static void
 ble_ll_sched_preempt(struct ble_ll_sched_item *sch,
                      struct ble_ll_sched_item *first)
 {
     struct ble_ll_sched_item *entry;
     struct ble_ll_sched_item *next;
-#if MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL) || MYNEWT_VAL(BLE_LL_ROLE_CENTRAL)
-    struct ble_ll_conn_sm *connsm;
-#endif
 
     entry = first;
 
@@ -158,55 +216,7 @@ ble_ll_sched_preempt(struct ble_ll_sched_item *sch,
         TAILQ_REMOVE(&g_ble_ll_sched_q, entry, link);
         entry->enqueued = 0;
 
-        switch (entry->sched_type) {
-#if MYNEWT_VAL(BLE_LL_ROLE_CENTRAL) || MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL)
-            case BLE_LL_SCHED_TYPE_CONN:
-                connsm = (struct ble_ll_conn_sm *)entry->cb_arg;
-                ble_ll_event_add(&connsm->conn_ev_end);
-                break;
-#endif
-#if MYNEWT_VAL(BLE_LL_ROLE_BROADCASTER)
-        case BLE_LL_SCHED_TYPE_ADV:
-            ble_ll_adv_preempted(entry->cb_arg);
-            break;
-#endif
-#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_EXT_ADV) && MYNEWT_VAL(BLE_LL_ROLE_OBSERVER)
-            case BLE_LL_SCHED_TYPE_SCAN_AUX:
-                ble_ll_scan_aux_break(entry->cb_arg);
-                break;
-#endif
-#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_PERIODIC_ADV)
-#if MYNEWT_VAL(BLE_LL_ROLE_BROADCASTER)
-            case BLE_LL_SCHED_TYPE_PERIODIC:
-                ble_ll_adv_periodic_rmvd_from_sched(entry->cb_arg);
-                break;
-#endif
-#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LL_EXT_ADV) && MYNEWT_VAL(BLE_LL_ROLE_OBSERVER)
-            case BLE_LL_SCHED_TYPE_SYNC:
-                ble_ll_sync_rmvd_from_sched(entry->cb_arg);
-                break;
-#endif
-#endif
-#if MYNEWT_VAL(BLE_LL_ISO_BROADCASTER)
-        case BLE_LL_SCHED_TYPE_BIG:
-            /* FIXME sometimes it may be useful to preempt... */
-            BLE_LL_ASSERT(0);
-            break;
-#endif
-#if MYNEWT_VAL(BLE_LL_EXT)
-            case BLE_LL_SCHED_TYPE_EXTERNAL:
-                ble_ll_ext_sched_removed(entry);
-                break;
-#endif
-#if MYNEWT_VAL(BLE_LL_ISO_BROADCAST_SYNC)
-            case BLE_LL_SCHED_TYPE_BIG_SYNC:
-                ble_ll_iso_big_sync_rmvd_from_sched(entry->cb_arg);
-                break;
-#endif
-            default:
-                BLE_LL_ASSERT(0);
-                break;
-        }
+        ble_ll_sched_drop(entry);
 
         entry = next;
     } while (entry != sch);
@@ -611,6 +621,13 @@ ble_ll_sched_conn_central_new(struct ble_ll_conn_sm *connsm,
     OS_ENTER_CRITICAL(sr);
 
     rc = ble_ll_sched_insert(sch, max_delay, preempt_none);
+#if MYNEWT_VAL(BLE_LL_EXT_SCHED_BLOCK)
+    if ((rc == 0) && ble_ll_ext_sched_blocked(sch, 0)) {
+        TAILQ_REMOVE(&g_ble_ll_sched_q, sch, link);
+        sch->enqueued = 0;
+        rc = -1;
+    }
+#endif
     if (rc == 0) {
         connsm->tx_win_off = ble_ll_tmr_t2u(sch->start_time - orig_start_time) /
                              BLE_LL_CONN_TX_OFF_USECS;
@@ -1040,6 +1057,18 @@ ble_ll_sched_execute_item(struct ble_ll_sched_item *sch)
 {
     int rc;
     uint8_t lls;
+
+#if MYNEWT_VAL(BLE_LL_EXT_SCHED_BLOCK)
+    if ((sch->sched_type != BLE_LL_SCHED_TYPE_EXTERNAL) &&
+        (sch->sched_type != BLE_LL_SCHED_TYPE_DTM) &&
+#if MYNEWT_VAL(BLE_LL_ISO_BROADCASTER)
+        (sch->sched_type != BLE_LL_SCHED_TYPE_BIG) &&
+#endif
+        ble_ll_ext_sched_blocked(sch, 1)) {
+        ble_ll_sched_drop(sch);
+        return BLE_LL_SCHED_STATE_DONE;
+    }
+#endif
 
     lls = ble_ll_state_get();
 

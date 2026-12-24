@@ -674,6 +674,17 @@ syscfg.defs:
             NimBLE LL and scheduler. See ble_ll_ext.h.
         experimental: 1
         value: 0
+    BLE_LL_EXT_SCHED_BLOCK:
+        description: >
+            Lets the external state implementation keep native scheduling
+            items off the air, e.g. while another radio user holds the
+            antenna: ble_ll_ext_sched_blocked() is asked before each item
+            starts and before a central places the first connection event of
+            a new connection. See ble_ll_ext.h.
+        restrictions:
+            - BLE_LL_EXT
+        experimental: 1
+        value: 0
 # Below settings allow to change scheduler timings. These should be left at
 # default values unless you know what you are doing!
     BLE_LL_SCHED_AUX_MAFS_DELAY:

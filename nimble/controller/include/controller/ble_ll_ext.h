@@ -52,6 +52,18 @@ void ble_ll_ext_halt(void);
 void ble_ll_ext_wfr_timer_exp(void);
 /* Called when an "external" scheduling item was removed from scheduler queue */
 void ble_ll_ext_sched_removed(struct ble_ll_sched_item *sch);
+#if MYNEWT_VAL(BLE_LL_EXT_SCHED_BLOCK)
+/* Called from interrupt context with a native (not "external", not DTM or
+ * BIG) scheduling item: with starting = 1 when the item is due to start, with
+ * starting = 0 when a central has just placed the first connection event of
+ * a new connection. Return non-zero to keep the item off the air. A starting
+ * item is then dropped as if it had been preempted: its owner moves on to its
+ * next event (a connection event counts as not held: the event counter and
+ * the supervision timer advance). A new connection is not created: no
+ * CONNECT_IND goes out and initiating continues.
+ */
+int ble_ll_ext_sched_blocked(struct ble_ll_sched_item *sch, int starting);
+#endif
 
 #endif
 
