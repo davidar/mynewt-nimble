@@ -50,7 +50,6 @@ enum { ST_ACKED, ST_NOACK, ST_CAF, ST_SENT, ST_EMPTY, ST_WATCHDOG, ST_DUTY, ST_R
 #define SRC_ZTHREAD 47
 #define CLAIM_RETRY_US 1000u
 #define CLAIM_TRIES 20
-#define RX_SOF_LATENCY 2052   /* samples, SOF stamp after the end of the SFD (channeliser front end) */
 
 #define GO_TIMEOUT_US 50000u          /* no result this long after GO (CSMA's worst case is ~36 ms): GO dropped or result lost */
 #define ECHO_HOLD_US 20000u           /* our own frame heard back within this long after its result is dropped */
@@ -77,6 +76,8 @@ static uint16_t src_short[SRC_ENTRIES + 1];
 static uint8_t src_ext[SRC_ENTRIES + 1][8];
 static uint8_t n_short, n_ext;        /* SRC_ENTRIES + 1 = overflow: pend-all */
 static int16_t cfg_cache[32];         /* -1 = unknown */
+/* samples (60 MS/s) from the end of the SFD to a frame's SOF stamp: the image's receiver says which (X_OTR_FLAGS2) */
+static int32_t sof_latency = MG_OTR_SOF_LATENCY_CHAN;
 
 /* transmit state */
 static enum { TX_IDLE, TX_CLAIM, TX_WAIT, TX_SETTLE, TX_DONE } tx_state;
@@ -188,6 +189,9 @@ void otrcp_radio_init(void)
     for (unsigned i = 0; i < sizeof(cfg_cache) / sizeof(cfg_cache[0]); i++) {
         cfg_cache[i] = -1;
     }
+    /* a folded 802.15.4 receiver raises every frame event later by a constant; images without the register read 0 */
+    sof_latency = (mg_rd(MG_X_OTR_FLAGS2) & MG_OTR_FLAGS2_ZFOLD) ? MG_OTR_SOF_LATENCY_ZFOLD : MG_OTR_SOF_LATENCY_CHAN;
+    otrcp_stats.sof_latency = (uint16_t)sof_latency;
     state = OT_RADIO_STATE_DISABLED;
     promisc = src_enabled = false;
     pan = 0xFFFF;
@@ -786,13 +790,16 @@ static void rx_one(otInstance *aInstance)
         return;
     }
     uint8_t ch = (uint8_t)(CH_FIRST + slot);
-    /* end of SFD on the core's microsecond clock (MG_TMR_US axis), then onto the free-running radio clock */
-    int32_t eosfd_us = (sub - RX_SOF_LATENCY) / 60;
+    /* end of SFD on the core's microsecond clock (MG_TMR_US axis), then onto the free-running radio clock;
+     * sub - sof_latency < 0: rounded down, not toward zero, so the stamp is the microsecond the end of SFD fell in */
+    int32_t eosfd_us = -((sof_latency - sub + 59) / 60);
     uint32_t t_tmr = sof_us + (uint32_t)eosfd_us;
     uint32_t s = mg_irq_save();
     uint32_t c = mg_rd(MG_X_OTR_CLK_LO), hi = mg_rd(MG_X_OTR_CLK_HI), t = mg_rd(MG_TMR_US);
     mg_irq_restore(s);
     uint64_t ts = (((uint64_t)hi << 32) | c) - (uint32_t)(t - t_tmr);
+    otrcp_stats.rx_last_ts = ts;
+    otrcp_stats.rx_last_tmr = t_tmr;
     int8_t dbm = code_dbm(code, ch);
     unsigned ftype = rx_psdu[0] & 7;
     if (ftype == 2) {                         /* ACKs belong to transmissions and are never forwarded */

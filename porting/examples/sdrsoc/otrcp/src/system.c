@@ -110,6 +110,9 @@ static void stats_at_exit(void)
             "floor %d dBm | cca code %u (%d dBm)\n", g_mg_rxcal.sets, g_mg_rxcal.ref_gain, mg_rxcal_live_gain(),
             mg_rxcal_delta_q8() / 256.0, g_mg_rxcal.zoff_q8 / 256.0, mg_rxcal_sens_dbm(), mg_rxcal_floor_dbm(), c->cca_code,
             c->cca_dbm);
+    fprintf(stderr, "otrcp: rx stamps: SOF latency %u samples (%s), last frame's end of SFD at timer %u us, "
+            "radio clock %llu us\n", c->sof_latency, c->sof_latency == MG_OTR_SOF_LATENCY_ZFOLD ? "folded receiver" : "channeliser",
+            c->rx_last_tmr, (unsigned long long)c->rx_last_ts);
 }
 #endif
 

@@ -540,3 +540,12 @@ behind the command words, a UDP "air" between several firmware processes, captur
 on stdio, so OpenThread's POSIX host attaches with `spinel+hdlc+forkpty://`. `make otrcp-bench` measures the
 platform's cycles and interrupt-masked windows in `tools/rv32sim.py`. RSSI, energy, sensitivity and the CCA threshold
 follow the receive calibration block ("Receive calibration").
+
+A received frame's timestamp (`mRxInfo.mTimestamp`, the end of the SFD) is its SOF stamp minus the receiver's
+latency, in 60 MS/s samples, rounded down to the microsecond. The latency depends on how the gateware was built:
+`MG_OTR_SOF_LATENCY_CHAN` (2052 samples, a receiver per channel behind the channel bank) or
+`MG_OTR_SOF_LATENCY_ZFOLD` (2317, one receiver time-shared across the bank's channels, every frame event 4.42 us
+later). The platform reads the image's feature word `MG_X_OTR_FLAGS2` once at start and takes the folded value when
+`MG_OTR_FLAGS2_ZFOLD` is set; an image without the register reads 0, the unfolded value. The native model takes the
+word from `MG_Z_FLAGS2` and prints, at exit, the last captured frame's end of SFD beside the firmware's stamp (on the
+core's timer, exact; on the radio clock, where the model's two clock reads may fall a microsecond or more apart).

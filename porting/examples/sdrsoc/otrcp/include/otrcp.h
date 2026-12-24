@@ -40,6 +40,9 @@ struct otrcp_stats {
     uint32_t energy_scans;
     uint8_t cca_code;                 /* the last cfg 25 written, and the dBm it stands for (calibration applied) */
     int8_t cca_dbm;
+    uint16_t sof_latency;             /* samples, SOF stamp after the end of the SFD, as chosen from X_OTR_FLAGS2 */
+    uint64_t rx_last_ts;              /* the last good frame's end of SFD on the radio clock (us) */
+    uint32_t rx_last_tmr;             /* ... and on the core's timer (MG_TMR_US), before the move onto the radio clock */
 };
 extern struct otrcp_stats otrcp_stats;
 #endif

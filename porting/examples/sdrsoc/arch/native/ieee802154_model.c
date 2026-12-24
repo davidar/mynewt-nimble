@@ -21,6 +21,10 @@
  *   MG_Z_DROP_RESULT=k   drop every k-th source-60 result (the firmware's lost-result path).
  *   MG_Z_RXGAIN=g[,ms,g2] the gateware's receive gain register (X_OTR_RXGAIN) reads valid with gain index g, and g2
  *                        from ms after start (a gain change while running); unset: the register reads 0 (no snoop).
+ *   MG_Z_FLAGS2=word     the image's FLAGS2 word (X_OTR_FLAGS2; default 0). With MG_OTR_FLAGS2_ZFOLD set the receiver
+ *                        is the folded one: SOF stamps come MG_OTR_SOF_LATENCY_ZFOLD samples after the end of the SFD
+ *                        in place of MG_OTR_SOF_LATENCY_CHAN. At exit the model prints the last captured frame's end of
+ *                        SFD on the core's timer and on the radio clock, to compare with the firmware's stamp.
  * Spinel: MG_SPINEL=stdio puts the Spinel mailbox on stdin/stdout (for OpenThread's spinel+hdlc+forkpty:// URL;
  * the HCI mailbox then has no host and stderr should be redirected with MG_LOG=file); otherwise the mailbox is a pty
  * whose slave path is printed on stderr and, with MG_SPINEL_PTY=path, made a symlink there. */
@@ -48,13 +52,15 @@
 #define CH0 11
 #define TURNAROUND_US 192u
 #define ACK_WAIT_US 864u                 /* macAckWaitDuration, 54 symbols */
-#define SOF_LAT 2052u                    /* samples from the end of the SFD to the SOF stamp (channeliser) */
 #define LAPSE_US 8738u                   /* 2^20 clocks at 120 MHz */
 #define CLK_OFFSET 0xFFF00000ull         /* the free clock starts just below a 32-bit wrap: the wrap is exercised */
 
 static int trace;
 static int rxgain = -1, rxgain2 = -1;    /* MG_Z_RXGAIN */
 static unsigned long long rxgain_ms;
+static uint32_t flags2;                  /* MG_Z_FLAGS2 */
+static uint32_t sof_lat = MG_OTR_SOF_LATENCY_CHAN;   /* samples from the end of the SFD to the SOF stamp */
+static uint64_t last_eosfd;              /* the last captured frame's end of SFD (samples) */
 static uint8_t cfg[32];
 static uint16_t slots_on = 0x7FF;
 
@@ -248,7 +254,8 @@ static void capture(unsigned slot, const uint8_t *psdu, unsigned n, uint8_t rssi
 {
     /* the frame occupied the air for (6 + n) octets ending at `end` (samples); SOF = end of SFD + latency */
     uint64_t start = end - (uint64_t)(6 + n) * OCTET_US * SMP_PER_US;
-    uint64_t sof = start + 5ull * OCTET_US * SMP_PER_US + SOF_LAT;
+    uint64_t eosfd = start + 5ull * OCTET_US * SMP_PER_US;
+    uint64_t sof = eosfd + sof_lat;
     ed_busy[slot].until = end;
     ed_busy[slot].code = rssi;
     if (rssi > ed_peak[slot]) ed_peak[slot] = rssi;
@@ -269,6 +276,7 @@ static void capture(unsigned slot, const uint8_t *psdu, unsigned n, uint8_t rssi
                    slot << MG_OTR_DESC_SLOT_SHIFT | (uint32_t)(sof % 60) << MG_OTR_DESC_SUB_SHIFT;
     ring[k].sof = (uint32_t)sof & 0xFFFFFF;
     ring[k].sof_us = (uint32_t)(sof / 60);
+    last_eosfd = eosfd;
 }
 
 /* a frame heard on channel ch (from the air or the replay), its last sample at `end` */
@@ -570,6 +578,7 @@ uint32_t z_rd(uint32_t off, uint64_t smp)
         int g = (rxgain2 >= 0 && US(smp) / 1000 >= rxgain_ms) ? rxgain2 : rxgain;
         return g >= 0 ? MG_OTR_RXGAIN_VALID | ((uint32_t)g & MG_OTR_RXGAIN_MASK) : 0;
     }
+    case MG_X_OTR_FLAGS2: return flags2;
     case MG_X_OTR_LO: return (lo_was ? MG_OTR_LO_AWAY : 0) | (lo_sticky ? MG_OTR_LO_MOVED : 0) | (lo_was ? MG_OTR_LO_HW : 0);
     case MG_X_SMBX_RX:
         if (spt == sph) return 0;
@@ -674,6 +683,8 @@ static void z_at_exit(void)
     fprintf(stderr, "model: air tx %u rx %u, replayed %u, capture dropped %u, events dropped %u, results %u, core words "
             "refused %u, lapses %u, spinel bytes dropped %u\n", n_air_tx, n_air_rx, n_pcap, rx_dropped, ev_dropped, results,
             refused_core, lapses, sp_dropped);
+    fprintf(stderr, "model: SOF latency %u samples, last captured frame's end of SFD at timer %u us, radio clock %llu us\n",
+            sof_lat, (uint32_t)US(last_eosfd), (unsigned long long)(US(last_eosfd) + CLK_OFFSET));
 }
 
 /* ---- set-up --------------------------------------------------------------------------------------------------- */
@@ -728,6 +739,10 @@ int z_init(int tr, uint64_t smp)
         if (sscanf(e, "%d,%llu,%d", &g, &ms, &g2) >= 1 && g >= 0 && g <= 127 && g2 <= 127) {
             rxgain = g; rxgain2 = g2; rxgain_ms = ms;
         }
+    }
+    if ((e = getenv("MG_Z_FLAGS2"))) {
+        flags2 = (uint32_t)strtoul(e, NULL, 0);
+        sof_lat = (flags2 & MG_OTR_FLAGS2_ZFOLD) ? MG_OTR_SOF_LATENCY_ZFOLD : MG_OTR_SOF_LATENCY_CHAN;
     }
     if ((e = getenv("MG_Z_LOAWAY_MS"))) {
         unsigned long long a, b;
