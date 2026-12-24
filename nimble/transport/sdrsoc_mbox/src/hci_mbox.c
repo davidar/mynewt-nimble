@@ -42,6 +42,8 @@ extern int ble_ll_set_public_addr(const uint8_t *addr);
  * (porting/examples/sdrsoc/include/sdrsoc/rxcal.h, README "Receive calibration"): read, set, or back to defaults.
  * MG_RXCAL_REPLY_LEN (34) return parameter bytes. */
 #define MG_VS_RXCAL 0xFFF4
+/* 0xFFF5, the radio-away notice, needs the link layer's state and runs in the LL task: it is registered in NimBLE's
+ * own vendor command table (porting/examples/sdrsoc/src/lonotice.c), not answered here. */
 
 /* The firmware's identity: a tag (Makefile FW_TAG) plus the tree's git describe when the Makefile passes it. */
 #ifndef MG_FW_TAG
@@ -99,7 +101,7 @@ _Static_assert(2 + 4 + MG_TXPWR_REPLY_LEN <= MYNEWT_VAL(BLE_TRANSPORT_EVT_SIZE),
 static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
-    uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 95 */
+    uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 99 */
     _Static_assert(MG_RXCAL_REPLY_LEN <= sizeof(ret), "0xFFF4 reply longer than the reply buffer");
     if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT && op != MG_VS_BUILD && op != MG_VS_RXCAL) {
         return 0;

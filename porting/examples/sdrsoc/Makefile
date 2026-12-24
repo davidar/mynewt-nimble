@@ -8,9 +8,11 @@
 #   make silence-smoke  the 30 s host-silence timer (hci_mbox.c) on a 2 s native build
 #   make rpa-bench  the resolving list on RV32IM (tools/rv32sim.py): checks and cycles per PDU (needs `make rv32`)
 #   make txpwr-test  unit test of the per-connection transmit power policy (ble_phy.c with the LL stubbed)
+#   make lonotice-test  the radio-away notice's rules (src/lonotice_rules.c: validation, window, clear_in, max_safe)
 #   make enc-test  unit test of the driver's link-layer encryption (CCM in ble_phy_tx / rx_end, MIC failures, T_IFS timing)
 #   make air-test  two native builds on a simulated air (test/airsim.py): a Bumble central connects to a Bumble
-#                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble)
+#                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble), then
+#                 the radio-away notice (test/lonotice_air.py; alone: make lonotice-air)
 #   make otrcp-libs OT_SRC=<openthread tree>   OpenThread's RCP libraries for rv32 and for the host (otrcp/CMakeLists.txt)
 #   make native-otrcp OT_SRC=...  host build: NimBLE + OpenThread's RCP on the simulated SoC with an 802.15.4 model
 #                 (Spinel on a pty or on stdio: arch/native/ieee802154_model.c); needs otrcp-libs
@@ -49,7 +51,8 @@ NIMBLE_SRC := $(wildcard $(NIMBLE)/nimble/controller/src/*.c) \
 	$(NIMBLE)/nimble/transport/common/hci_h4/src/hci_h4.c \
 	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
-	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/rxcal.c $(EX)/src/main.c
+	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/rxcal.c \
+	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c
 
 INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
@@ -65,7 +68,7 @@ ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke silence-smoke txpwr-test enc-test rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
+.PHONY: native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -122,6 +125,11 @@ enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	  $(EX)/arch/native/aes_model.c $(EX)/src/rxcal.c
 	$(OUT)/enc_test
 
+lonotice-test:
+	@mkdir -p $(OUT)
+	gcc -O1 -g -Wall -I$(EX)/include -o $(OUT)/lonotice_test $(EX)/test/lonotice_test.c $(EX)/src/lonotice_rules.c
+	$(OUT)/lonotice_test
+
 smoke:
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll --no-txscale
@@ -137,6 +145,10 @@ rpa-bench:
 
 air-test:
 	$(PYTHON) -I $(EX)/test/conn_air.py $(OUT)/native/sdrsoc-ll
+	$(PYTHON) -I $(EX)/test/lonotice_air.py $(OUT)/native/sdrsoc-ll
+
+lonotice-air:
+	$(PYTHON) -I $(EX)/test/lonotice_air.py $(OUT)/native/sdrsoc-ll
 
 # ---- OpenThread's radio co-processor beside NimBLE (otrcp/) ----------------------------------------------------
 # OT_SRC: an OpenThread tree (tested at e40106e). The libraries are built by CMake (otrcp/CMakeLists.txt) into

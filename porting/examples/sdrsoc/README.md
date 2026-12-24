@@ -14,7 +14,7 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 |---|---|
 | `nimble/drivers/sdrsoc/` | the PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `pkg.yml`, `syscfg.yml` (`MG_AES_HW`) |
 | `porting/npl/bare/` | a single-thread, interrupt-driven NPL with no RTOS; its README says what it does and does not provide |
-| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer |
+| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer (0xFFF5 is in `src/lonotice.c`, see "Radio-away notice") |
 | `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
 No NimBLE file outside these directories is modified. The port was written against commit
@@ -305,8 +305,9 @@ u32 tx_good, tx_late, rx_end, rx_crc_err, rx_mic_err, wfr, ifs_n, ifs_enc_n, ifs
 ifs_min_lead_enc, ifs_max_used_enc, dec_max, dec_max_len, enc_max, enc_max_len. Then 44 more bytes follow
 (95 in all, format still 1, so a reader of the first 51 keeps working): u32 per_win, per_hit, per_empty, per_deaf,
 per_txwin, per_ifs, cen_ev, cen_late, per_err_n; i32 per_err_sum; u16 per_win_max_us, per_err_max (see "Peripheral
-role"; anchor errors in stamps). The Command Complete is then 101 bytes, so `BLE_TRANSPORT_EVT_SIZE` is 104
-(`hci_mbox.c` checks the size at build time).
+role"; anchor errors in stamps), then u32 lon_skip, the connection events skipped for a radio-away notice (see
+"Radio-away notice"; 99 bytes in all, a reader of the first 95 keeps working). The Command Complete is then 105 bytes,
+so `BLE_TRANSPORT_EVT_SIZE` is 108 (`hci_mbox.c` checks the size at build time).
 
 `make enc-test` is a unit test of the driver's part (the LL stubbed, the AES block modelled; everything twice: on the
 Aes128 page and on the AesCcm page, `arch/native/aes_model.c` with the engine modelled, which must take the engine
@@ -341,7 +342,9 @@ make enc-test       # the driver's link-layer encryption, the LL stubbed (Aes128
 MG_SIM_AESCCM=1 make smoke   # the same smoke test with page 7 modelled as AesCcm (CAPS "CCM1", the CCM engine)
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
 make rpa-bench      # the resolving list on the RV32 simulator: checks and cycles per frame (after make rv32)
-make air-test       # two native builds on a simulated air: Bumble central and peripheral, GATT, pairing, privacy
+make air-test       # two native builds on a simulated air: Bumble central and peripheral, GATT, pairing, privacy,
+                    # then the radio-away notice on a 7.5 ms connection (alone: make lonotice-air)
+make lonotice-test  # the radio-away notice's rules: validation, the window, clear_in, max_safe
 ```
 
 For the soft core, with `gcc-riscv64-unknown-elf` 14.2.0 and `picolibc-riscv64-unknown-elf` 1.8.10 (Debian
@@ -357,9 +360,9 @@ it also works as `make -f <tree>/porting/examples/sdrsoc/Makefile rv32` from any
 a submodule of another project. `NIMBLE` defaults to the root of the tree the Makefile is in, and `OUT` to `build/`
 next to the Makefile. Both can be overridden, for example `OUT=/path/to/out`.
 
-The default rv32 build is about 63.5 KB of text and 28.5 KB of data and bss including a 4 KB stack: about 92 KB
-of the 256 KB RAM. The peripheral role accounts for about 3.1 KB of the text and LL privacy for about 5.5 KB of
-the text and 0.9 KB of bss. `__FILE__` strings in assert messages are recorded relative to the tree root through
+The default rv32 build is about 64.5 KB of text and 28 KB of data and bss including a 4 KB stack: about 93 KB
+of the 256 KB RAM. The peripheral role accounts for about 3.1 KB of the text, LL privacy for about 5.5 KB of
+the text and 0.9 KB of bss, and the radio-away notice for about 1.5 KB of the text. `__FILE__` strings in assert messages are recorded relative to the tree root through
 `PREFIX_MAP`, so the image does not depend on where the tree is checked out.
 
 Board identity is a set of build options, all empty by default so the tree carries no board's addresses:
@@ -458,6 +461,64 @@ Anything else, or a value out of range, answers 0x12 and changes nothing. Comman
 A host sends the block whenever its own calibration or the gain changes; the gain register covers the moves in
 between. `make smoke` checks the command, `make txpwr-test` (T10) the BLE line's motion, and the native 802.15.4 model
 has `MG_Z_RXGAIN=g[,ms,g2]` to drive the gain register.
+
+## Radio-away notice
+
+On an SDR the receive window can leave the BLE band for a while: the host retunes the local oscillator to visit
+another band, and while it is away the gateware mutes the core's BLE frames. Without warning, the controller would
+transmit into the mute, wait out a receive window per event, count the silent events against the peer in the
+transmit power policy, scan blind, and could open a connection whose first events land in the excursion. The host
+knows each excursion in advance, so it tells the controller first with **vendor command 0xFFF5**: "the radio leaves
+in `lead_us` from now, for `dur_us`". This is the timeslot idea of Nordic's MPSL and of ESP32's coexistence
+scheduler, booked over HCI because the other radio user is the host.
+
+Over the window `[receipt + lead, receipt + lead + dur)` the controller:
+
+- skips every connection event (central and peripheral) whose air time overlaps the window, including one that would
+  straddle its start. The event counter and the supervision timer advance as for an event that was not held, but
+  nothing reaches the PHY, so the transmit power policy sees neither a miss nor an empty window. Skips are counted:
+  0xFFF5 `skipped` since boot, 0xFFF2 `lon_skip` until cleared;
+- drops advertising events that overlap it (as if preempted), stops scanning and initiating at its start and resumes
+  them at its end;
+- sends no CONNECT_IND whose first connection event would land in it (initiating carries on and connects after);
+- lets a connection event that was already under way when the notice arrived run to its planned end.
+
+A newer notice replaces the one held, CANCEL ends it at once (connections resume at their next event), and HCI Reset
+clears it. A window longer than a connection's supervision margin still goes ahead: the link may time out, and the
+reply's `max_safe_us` says beforehand how long a window every connection survives.
+
+Parameters, 12 bytes, little-endian:
+
+| bytes | field |
+|---|---|
+| 0 | version, 1 |
+| 1 | flags: bit 0 CANCEL (over now: lead and dur ignored), bit 1 OPEN (no planned end: dur ignored), bits 2-7 zero |
+| 2 | seq, echoed in the reply |
+| 3 | reserved, 0 |
+| 4..7 | `lead_us`, 0..1,000,000 |
+| 8..11 | `dur_us`, 1..10,000,000 unless OPEN or CANCEL |
+
+Anything else answers 0x12 with no return parameters and changes nothing. Command Complete returns 15 bytes:
+
+| bytes | field |
+|---|---|
+| 0 | version (1) |
+| 1 | seq |
+| 2 | connections held |
+| 3..6 | `clear_in_us`, uint32 LE: from receipt until the controller's own activity that is under way, or due and ending before the window opens, is over (0 for CANCEL). The host moves no earlier than max(lead, clear_in) |
+| 7..10 | `max_safe_us`, uint32 LE: the longest window that keeps every connection inside its supervision timeout with one connection interval of margin, counted from when each last received a packet; 0xFFFFFFFF with no connection |
+| 11..14 | `skipped`, uint32 LE: connection events skipped for notices since boot |
+
+The window is held through NimBLE's external-state API (`BLE_LL_EXT`) with `BLE_LL_EXT_SCHED_BLOCK`, a small
+controller addition: the scheduler asks `ble_ll_ext_sched_blocked()` before each item starts and before a central
+places a new connection, and drops a blocked item exactly as it would drop a preempted one; for the window the link
+layer sits in `BLE_LL_STATE_EXTERNAL`, from which the scanner does not resume. Items are judged one at a time when
+they come due, so a CANCEL or a newer notice takes effect at the next event. The command runs in the LL task through
+NimBLE's own vendor command table (`src/lonotice.c`), because it reads the link layer's state. `make lonotice-test`
+checks the rules, `make smoke` the command and the pauses of advertising and scanning, and `make lonotice-air` a
+7.5 ms connection on the simulated air: a 60 ms window on either end skips 8 or 9 events, the gap on air matches the
+count, the link holds; an OPEN window cancelled after 150 ms resumes within one interval; initiating waits for the
+CANCEL; a 1.5 s window ends the link with a supervision timeout, as `max_safe_us` warned.
 
 ## Related projects
 

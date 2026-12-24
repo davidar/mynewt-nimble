@@ -2,7 +2,8 @@
 """Drive the native controller build (arch/native, simulated SoC) over H4 on stdin/stdout: the HCI commands a host
 (Bumble, BlueZ) sends to bring up a central, plus LE Encrypt checked against the `cryptography` package, then
 advertising and scanning for a moment with the PHY trace on, the transmit power path (vendor commands 0x0002 and
-0xFFF1, the attenuation in each BLE_SET word), and the receive calibration block (0xFFF4). Run: python3 -I test/hci_smoke.py OUT/native/sdrsoc-ll [--no-txscale]
+0xFFF1, the attenuation in each BLE_SET word), the receive calibration block (0xFFF4) and the radio-away notice
+(0xFFF5: validation, replies, advertising and scanning paused over the window). Run: python3 -I test/hci_smoke.py OUT/native/sdrsoc-ll [--no-txscale]
 (--no-txscale: the simulated SoC reports an image without the BLE TX scale; only the power checks run)"""
 import os, struct, subprocess, sys, threading, time
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -175,18 +176,18 @@ r = cmd(0x3F, VS_SET_TX_PWR, struct.pack("<b", 127)); check("VS Set TX Power def
 
 # 0xFFF2: PHY counters + T_IFS / CCM timing (mg_phystat.h). No connection here: frames sent, nothing encrypted.
 VS_PHYSTAT = 0x3F2
-PHYSTAT = "<B9I7H9Ii2H"          # the original 51 bytes + the 44-byte connection-role block: 95
+PHYSTAT = "<B9I7H9Ii2HI"         # the original 51 bytes + the 48-byte connection-role block: 99
 NPS = 1 + struct.calcsize(PHYSTAT)
 r = cmd(0x3F, VS_PHYSTAT)
-check("phystat read: format 1, 95 bytes", r[0] == 0 and len(r) == NPS and r[1] == 1, r.hex())
-v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (0,) * 29
+check("phystat read: format 1, 99 bytes", r[0] == 0 and len(r) == NPS and r[1] == 1, r.hex())
+v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (0,) * 30
 check("phystat: frames sent, no MIC errors, no encrypted T_IFS reply, nothing encrypted yet",
       v[1] > 0 and v[5] == 0 and v[8] == 0 and v[9] == 0 and v[11] == 0xFFFF and v[13] == 0 and v[14] == 0
       and v[16] == 0, str(v))
-check("phystat role block: no connection, all zero", v[17:] == (0,) * 12, str(v[17:]))
+check("phystat role block: no connection, no notice skips, all zero", v[17:] == (0,) * 13, str(v[17:]))
 r = cmd(0x3F, VS_PHYSTAT, b"\x02"); check("phystat bad parameter refused", r[0] == 0x12, r.hex())
 r = cmd(0x3F, VS_PHYSTAT, b"\x01"); check("phystat read + clear", r[0] == 0 and len(r) == NPS)
-r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 29
+r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 30
 check("phystat cleared", v[1] == 0 and v[2] == 0 and v[7] == 0 and v[10] == 0xFFFF, str(v))
 
 # 0xFFF4: the receive calibration block (include/sdrsoc/rxcal.h). The plain native SoC has no page 9, so the gain
@@ -214,6 +215,80 @@ for bad, why in ((blk[:-1], "short"), (bytes([2]) + blk[1:], "unknown flag"), (b
     check("rxcal refused: %s" % why, st == 0x12 and v2 and v2[25] == 1 and struct.pack("<BBhhhh11bbb", *v2[1:20]) == blk)
 st, v = rxcal(b"\xff")
 check("rxcal back to the defaults (sets 2)", st == 0 and v and v[2] == 40 and v[6] == 0 and v[19] == -68 and v[25] == 2, str(v))
+
+# 0xFFF5: the radio-away notice (include/sdrsoc/lonotice.h). Validation as the host's model (lonotice.check_params):
+# an invalid command answers the status byte alone; an accepted one 15 return bytes (version, seq, connections,
+# clear_in_us, max_safe_us, skipped).
+VS_LON = 0x3F5
+NO_CONN = 0xFFFFFFFF
+def lonp(lead, dur, seq=0, flags=0, ver=1, res=0):
+    return struct.pack("<BBBBII", ver, flags, seq, res, lead, dur)
+def lon(params):
+    r = cmd(0x3F, VS_LON, params)
+    return r[0], (struct.unpack("<BBBIII", r[1:]) if len(r) == 16 else None), len(r)
+st, v, n = lon(lonp(0, 0, 7, flags=1))
+check("lonotice CANCEL with nothing held: version 1, seq echoed, no connection, max_safe none, nothing skipped",
+      st == 0 and v == (1, 7, 0, 0, NO_CONN, 0), str((st, v)))
+for p_, why in ((lonp(0, 1000, ver=2), "version 2"), (lonp(0, 1000, flags=0x04), "flag bit 2"),
+                (lonp(0, 1000, res=1), "reserved byte"), (lonp(1000001, 1000), "lead > 1 s"), (lonp(0, 0), "dur 0"),
+                (lonp(0, 10000001), "dur > 10 s"), (lonp(0, 1000)[:11], "11 bytes"), (lonp(0, 1000) + b"\0", "13 bytes"),
+                (b"", "no parameters")):
+    st, v, n = lon(p_)
+    check("lonotice refused: %s (0x12, status byte only)" % why, st == 0x12 and n == 1, str((st, n)))
+st, v, n = lon(lonp(1000000, 10000000, 9))
+check("lonotice at the limits (lead 1 s, dur 10 s) accepted, clear_in 0 with no connection",
+      st == 0 and v == (1, 9, 0, 0, NO_CONN, 0), str(v))
+st, v, n = lon(lonp(5, 0, 10, flags=2)); check("lonotice OPEN (dur 0) accepted", st == 0 and v and v[1] == 10, str(v))
+st, v, n = lon(lonp(0, 0, 11, flags=3)); check("lonotice CANCEL|OPEN = CANCEL", st == 0 and v and v[1] == 11 and v[3] == 0, str(v))
+
+def stamps(lines, key):
+    return [int(l[1:12]) for l in lines if key in l]
+def biggest_gap(ts):
+    gaps = [(b - a, a, b) for a, b in zip(ts, ts[1:])]
+    return max(gaps) if gaps else (0, 0, 0)
+
+# advertising every 20 ms; a notice 50 ms ahead for 300 ms: no advertising frame inside, advertising carries on after
+r = cmd(8, 0x06, struct.pack("<HHBBB6sBB", 32, 32, 0, 0, 0, bytes(6), 7, 0)); check("LE Set Advertising Parameters 20 ms", r[0] == 0)
+r = cmd(8, 0x0A, b"\x01"); time.sleep(0.2)
+n0 = len(trace)
+st, v, n = lon(lonp(50000, 300000, 12)); check("lonotice 50 ms ahead for 300 ms while advertising", st == 0, str(v))
+time.sleep(0.6); r = cmd(8, 0x0A, b"\x00")
+at = stamps(trace[n0:], "BLE_AT")
+g = biggest_gap(at)
+# an event overlapping the window is dropped: the gap is the window plus up to one interval + advDelay (10 ms) each side
+check("advertising paused for the window (largest gap 300..360 ms) and resumed after it",
+      300000 <= g[0] <= 360000 and sum(1 for t in at if t > g[2]) >= 5 and sum(1 for t in at if t <= g[1]) >= 1,
+      f"gap {g[0] / 1000:.1f} ms, {len(at)} frames")
+
+# continuous scanning (30 ms windows): the same notice stops the receive windows, scanning resumes after
+r = cmd(8, 0x0B, struct.pack("<BHHBB", 0, 0x30, 0x30, 1, 0)); check("LE Set Scan Parameters", r[0] == 0)
+r = cmd(8, 0x0C, b"\x01\x00"); time.sleep(0.2)
+n0 = len(trace)
+st, v, n = lon(lonp(50000, 300000, 13)); check("lonotice while scanning", st == 0, str(v))
+time.sleep(0.6)
+arms = stamps(trace[n0:], "rx arm")
+g = biggest_gap(arms)
+# channel 39 has no receiver here (no "rx arm"), so a 30 ms window next to the notice's can widen the gap by one
+check("scanning paused for the window (no receive window armed for 270..375 ms) and resumed after it",
+      270000 <= g[0] <= 375000 and sum(1 for t in arms if t > g[2]) >= 3, f"gap {g[0] / 1000:.1f} ms, {len(arms)} arms")
+# OPEN, then CANCEL after ~250 ms: scanning stops until the CANCEL, then resumes at once
+n0 = len(trace)
+st, v, n = lon(lonp(0, 0, 14, flags=2)); time.sleep(0.25)
+n1 = len(trace)
+st2, v2, n2 = lon(lonp(0, 0, 15, flags=1)); time.sleep(0.2)
+arms_open = stamps(trace[n0:n1], "rx arm"); arms_after = stamps(trace[n1:], "rx arm")
+check("lonotice OPEN stops scanning until CANCEL; CANCEL resumes it", st == 0 and st2 == 0 and len(arms_open) <= 1
+      and len(arms_after) >= 3, f"arms while open {len(arms_open)}, after cancel {len(arms_after)}")
+r = cmd(8, 0x0C, b"\x00\x00"); check("LE Set Scan Disable", r[0] == 0)
+# HCI Reset clears a held window
+st, v, n = lon(lonp(0, 0, 16, flags=2))
+r = cmd(3, 0x03); check("Reset with an OPEN window held", r[0] == 0)
+r = cmd(8, 0x05, bytes.fromhex("c0ffee0000c0")[::-1])      # Reset cleared the random address the scan uses
+r2 = cmd(8, 0x0B, struct.pack("<BHHBB", 0, 0x30, 0x30, 1, 0)); r3 = cmd(8, 0x0C, b"\x01\x00")
+n0 = len(trace); time.sleep(0.3)
+check("scanning runs after the Reset (the window went with it)", r[0] == r2[0] == r3[0] == 0 and
+      len(stamps(trace[n0:], "rx arm")) >= 3, f"{len(stamps(trace[n0:], 'rx arm'))} arms")
+r = cmd(8, 0x0C, b"\x00\x00")
 
 open(os.environ.get("MG_TRACE_OUT", "/dev/null"), "w").write("\n".join(trace) + "\n")
 p.terminate()

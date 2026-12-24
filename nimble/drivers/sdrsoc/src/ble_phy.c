@@ -1143,7 +1143,7 @@ void ble_phy_encrypt_disable(void) { p.enc = 0; }
 /* Vendor command 0xFFF2 (mg_phystat.h): PHY counters and the T_IFS / CCM timing, all little-endian:
  * [0] format (1); u32 tx_good, tx_late, rx_end, rx_crc_err, rx_mic_err, wfr, ifs_n, ifs_enc_n, ifs_late_enc;
  * u16 ifs_min_lead, ifs_min_lead_enc, ifs_max_used_enc, dec_max, dec_max_len, enc_max, enc_max_len (stamps,
- * 60 per us; 0xFFFF = nothing measured yet); then the connection-role block (struct mg_role_stats, 44 bytes). */
+ * 60 per us; 0xFFFF = nothing measured yet); then the connection-role block (struct mg_role_stats, 48 bytes). */
 static uint8_t *put32(uint8_t *o, uint32_t v) { o[0] = v; o[1] = v >> 8; o[2] = v >> 16; o[3] = v >> 24; return o + 4; }
 static uint8_t *put16(uint8_t *o, uint16_t v) { o[0] = v; o[1] = v >> 8; return o + 2; }
 uint8_t mg_phystat_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len)
@@ -1185,6 +1185,7 @@ uint8_t mg_phystat_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t 
     o = put32(o, (uint32_t)r->per_err_sum);
     o = put16(o, r->per_win_max_us);
     o = put16(o, r->per_err_max);
+    o = put32(o, r->lon_skip);
     if (len == 1) {
         memset(r, 0, sizeof(*r));
         memset(&g_mg_phy_stats, 0, sizeof(g_mg_phy_stats));

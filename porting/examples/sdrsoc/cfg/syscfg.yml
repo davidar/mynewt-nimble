@@ -41,7 +41,10 @@ syscfg.vals:
     BLE_LL_RFMGMT_ENABLE_TIME: 0         # the radio is always on
     BLE_LL_TX_PWR_DBM: 0
     BLE_LL_DTM: 0
-    BLE_LL_HCI_VS: 1                     # NimBLE's vendor commands (the transport adds 0xFFF0)
+    BLE_LL_HCI_VS: 1                     # NimBLE's vendor commands (the transport adds 0xFFF0-0xFFF4; 0xFFF5 registers here)
+    # the radio-away notice (vendor command 0xFFF5, src/lonotice.c) holds its window through NimBLE's external-state API
+    BLE_LL_EXT: 1
+    BLE_LL_EXT_SCHED_BLOCK: 1
     BLE_LL_HCI_VS_EVENT_ON_ASSERT: 0     # its handler is Mynewt-only (__BKPT, __assert_func)
     # public BD_ADDR: none here (NimBLE's default 0), because each controller needs its own. Give one at build
     # time (make PUBLIC_ADDR=0x02AABBCCDDEE: a locally administered unicast address has bit 1 of the first byte
@@ -54,7 +57,7 @@ syscfg.vals:
     BLE_TRANSPORT_ACL_COUNT: 8
     BLE_TRANSPORT_ACL_SIZE: 251
     BLE_TRANSPORT_EVT_COUNT: 4
-    BLE_TRANSPORT_EVT_SIZE: 104          # vendor command 0xFFF2's Command Complete is 101 bytes (2 + 4 + 95), 0xFFF1's 93; NimBLE's default is 70
+    BLE_TRANSPORT_EVT_SIZE: 108          # vendor command 0xFFF2's Command Complete is 105 bytes (2 + 4 + 99), 0xFFF1's 93; NimBLE's default is 70
     BLE_TRANSPORT_EVT_DISCARDABLE_COUNT: 16
 
     # mynewt-core (kernel/os) settings the controller reads

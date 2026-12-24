@@ -8,7 +8,7 @@
 
 #define MG_PHYSTAT_FORMAT 1
 #define MG_PHYSTAT_LEN_V1 51    /* the first reply; readers of it take the first 51 bytes of a longer one */
-#define MG_PHYSTAT_LEN 95       /* return parameter bytes after the status: v1 + the connection-role block */
+#define MG_PHYSTAT_LEN 99       /* return parameter bytes after the status: v1 + the connection-role block */
 
 struct mg_enc_timing {
     uint32_t ifs_n;             /* replies armed T_IFS after a received frame */
@@ -24,7 +24,7 @@ struct mg_enc_timing {
 };
 extern struct mg_enc_timing g_mg_enc_timing;
 
-/* connection events by role (bytes 51..94 of the reply). As peripheral, an "anchor window" is the receive window the
+/* connection events by role (bytes 51..98 of the reply). As peripheral, an "anchor window" is the receive window the
  * LL opens for the central's first frame of an event (ble_phy_rx_set_start_time + ble_phy_wfr_enable in a connection
  * event of a peripheral connection); a transmit window is the first one after CONNECT_IND or a connection update,
  * where the anchor can be anywhere inside transmitWindowSize. The anchor error is the received frame's SOF stamp minus
@@ -43,6 +43,8 @@ struct mg_role_stats {
     int32_t per_err_sum;        /* their sum, stamps (mean = sum / n) */
     uint16_t per_win_max_us;    /* longest window asked for outside transmit windows (2 x widening + 61 us) */
     uint16_t per_err_max;       /* largest |anchor error|, stamps (saturates at 0xFFFE) */
+    uint32_t lon_skip;          /* connection events skipped for a radio-away notice (vendor command 0xFFF5,
+                                 * porting/examples/sdrsoc/include/sdrsoc/lonotice.h); not misses */
 };
 extern struct mg_role_stats g_mg_role_stats;
 
@@ -51,6 +53,6 @@ extern struct mg_role_stats g_mg_role_stats;
  * rx_crc_err, rx_mic_err, wfr, ifs_n, ifs_enc_n, ifs_late_enc; u16 ifs_min_lead, ifs_min_lead_enc, ifs_max_used_enc,
  * dec_max, dec_max_len, enc_max, enc_max_len (51 bytes, the original format 1 reply); then u32 per_win, per_hit,
  * per_empty, per_deaf, per_txwin, per_ifs, cen_ev, cen_late, per_err_n; i32 per_err_sum; u16 per_win_max_us,
- * per_err_max (struct mg_role_stats order). */
+ * per_err_max; u32 lon_skip (struct mg_role_stats order). Readers of an older, shorter reply take its first bytes. */
 uint8_t mg_phystat_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len);
 #endif
