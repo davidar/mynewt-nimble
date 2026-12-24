@@ -4,6 +4,7 @@
 #   make rv32     bare-metal RV32IMC image for the SoC (arch/rv32), sizes printed
 #   make test     CCM cross-check against the `cryptography` package, software and AES-block (modelled) paths
 #   make smoke    HCI smoke test of the native build (needs `make native` and the `cryptography` package)
+#   make txpwr-test  unit test of the per-connection transmit power policy (ble_phy.c with the LL stubbed)
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
 #   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
 #                vendor command 0xFFF0, hci_mbox.c)
@@ -41,7 +42,7 @@ ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke check-nimble
+.PHONY: native rv32 test smoke txpwr-test check-nimble
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -85,5 +86,11 @@ test:
 	$(PYTHON) -I $(EX)/test/test_ccm.py sw
 	$(PYTHON) -I $(EX)/test/test_ccm.py hw
 
+txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
+	gcc -O1 -g -DMG_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) \
+	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c
+	$(OUT)/txpwr_test
+
 smoke:
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll
+	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll --no-txscale

@@ -14,6 +14,7 @@
 #include "nimble/transport/hci_h4.h"
 #include "nimble/hci_common.h"
 #include "sdrsoc/arch.h"
+#include "ble/mg_txpwr.h"
 
 /* The port's vendor commands, answered here before NimBLE sees it (OGF 0x3F, OCF 0x3F0; NimBLE's own vendor commands
  * use OCF 0x001..0x0FF). MG_VS_SET_PUBLIC_ADDR: 6 parameter bytes, the public BD_ADDR little-endian as in Read
@@ -22,6 +23,9 @@
  * BLE_LL_PUBLIC_DEV_ADDR (e.g. porting/examples/sdrsoc/cfg/syscfg.yml). A host may send it after every Reset. */
 #define MG_VS_SET_PUBLIC_ADDR 0xFFF0
 extern int ble_ll_set_public_addr(const uint8_t *addr);
+/* MG_VS_TXPWR (OCF 0x3F1): the BLE transmit power policy, read or set (nimble/drivers/sdrsoc/include/ble/mg_txpwr.h,
+ * porting/examples/sdrsoc/README.md "Transmit power"). Command Complete carries MG_TXPWR_REPLY_LEN (87) return parameter bytes. */
+#define MG_VS_TXPWR 0xFFF1
 
 #define TXQ_SIZE (MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_LL_COUNT) + MYNEWT_VAL(BLE_TRANSPORT_EVT_COUNT) + \
                   MYNEWT_VAL(BLE_TRANSPORT_EVT_DISCARDABLE_COUNT))
@@ -41,15 +45,21 @@ static struct hci_h4_sm h4;
 
 int ble_transport_to_hs_evt_impl(void *buf);
 
+/* the event buffer must hold 0xFFF1's Command Complete: event header 2, num_packets + opcode + status 4, the reply */
+_Static_assert(2 + 4 + MG_TXPWR_REPLY_LEN <= MYNEWT_VAL(BLE_TRANSPORT_EVT_SIZE), "BLE_TRANSPORT_EVT_SIZE too small for 0xFFF1");
+
 /* A vendor command of this port: consume it and answer with Command Complete; 1 if it was one. */
 static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
-    if (op != MG_VS_SET_PUBLIC_ADDR) {
+    uint8_t ret[MG_TXPWR_REPLY_LEN], nret = 0;
+    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR) {
         return 0;
     }
     uint8_t status = 0x12;
-    if (cmd->length == 6) {
+    if (op == MG_VS_TXPWR) {
+        status = mg_txpwr_vs_cmd(cmd->data, cmd->length, ret, &nret);
+    } else if (cmd->length == 6) {
         int i, any = 0;
         for (i = 0; i < 6; i++) {
             any |= cmd->data[i];
@@ -64,10 +74,13 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
     if (ev) {
         struct ble_hci_ev_command_complete *cc = (void *)ev->data;
         ev->opcode = BLE_HCI_EVCODE_COMMAND_COMPLETE;
-        ev->length = sizeof(*cc);
+        ev->length = sizeof(*cc) + nret;
         cc->num_packets = 1;
         cc->opcode = op;
         cc->status = status;
+        for (uint8_t k = 0; k < nret; k++) {
+            cc->return_params[k] = ret[k];
+        }
         ble_transport_to_hs_evt_impl(ev);
     }
     return 1;

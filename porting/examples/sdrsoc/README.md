@@ -65,6 +65,118 @@ The core needs RV32IMC with Zicsr, machine mode only. No MMU, PMP or misaligned 
 - **AES-CCM** is done by the driver. It encrypts in `ble_phy_tx` before loading the PDU and decrypts and checks
   the MIC at the end of reception, before `ble_ll_rx_end`.
 
+## Transmit power
+
+The gateware scales each BLE frame's samples by an attenuation the driver puts in the frame's `BLE_SET` command
+(bits 21:16, 0-63 dB; gateware flag `bletxpwr`, `MG_X_SYS_STATUS` bit 0). Full scale at the AD9361's
+transmit gain is taken as NimBLE's 0 dBm (`BLE_LL_TX_PWR_DBM`) for the LL's level. The per-connection policy uses
+the real figure, `MG_BLE_TXPWR_FULL_DBM` (default +20: the full-scale output referred to our own RX scale, +19.5
++-5.5 dBm from a reciprocity measurement on the development board; re-derive it for another board or gain).
+
+- `ble_phy_tx_power_round/_set/_get` work in 1 dB steps from 0 down to -63 dBm. The LL's level (default 0 dBm,
+  NimBLE's vendor command 0xFC02 sets it) is the ceiling for every frame.
+- **Advertising, SCAN_REQ, CONNECT_IND** go out at the LL's level; the per-connection policy below does not touch
+  them. Legacy advertising takes the level in force when LE Set Advertising Parameters runs (NimBLE latches it in
+  the advertising set; LE Read Advertising Physical Channel Tx Power reports the current level), so a host lowers
+  advertising power with 0xFC02 and then (re)sends the parameters. Extended advertising's own TX power field is
+  not available: `BLE_EXT_ADV` is 0 in `cfg/syscfg.yml` (turning it on changes the commands the host stack uses).
+  Active scanning and initiating set the LL's level too, so SCAN_REQ and CONNECT_IND follow 0xFC02. They stay out
+  of the policy on purpose: the peer is not yet a connection with an RSSI history, and a lost CONNECT_IND costs a
+  whole connection attempt.
+- **Per-connection policy** (this NimBLE version has no LE Power Control and sets one global level at each
+  connection event, so the hook is in the driver), two rules:
+  - *RSSI rule*: at the end of each good-CRC frame in a connection event the driver folds its RSSI into that
+    connection's average. Once 4 frames are heard, it attenuates the connection's frames so that the peer receives
+    us at `MG_BLE_TXPWR_TARGET_DBM` (-70 dBm: a -90 dBm sensitivity plus a 20 dB margin). The path loss is
+    `MG_BLE_TXPWR_PEER_DBM` (0 dBm, the peer's own assumed power) minus its RSSI: `att = full + rssi - target -
+    peer`. The attenuation stops at `MG_BLE_TXPWR_MAX_ATT` (24 dB: the deepest cap measured clean against a test
+    peripheral, past the clipping knee of our own receiver), rises by at most 1 dB per frame heard, and falls at once.
+    With the defaults a peer heard at -55 dBm (a peripheral a few metres away) gets the 24 dB floor; one at -66 dBm or weaker gets less and is heard
+    at the target. A connection not heard yet is at full power. (Firmware before this had no full-scale term; the
+    workaround there was `peer = -20`. Here that counts full scale twice: keep `peer` the peer's own power.)
+  - *Miss rule*: power comes back only on evidence that the peer lost us, never because time passed. A connection
+    event is missed when the peer's NESN asks for a frame of ours again (NACK; this covers the peripheral role too,
+    whose frame usually ends the event: the central's first frame of the next event answers it). At most one miss
+    counts per event. An isolated NACK gives nothing back: from `MG_BLE_TXPWR_MISS_RUN` (2) NACKed events in a row,
+    each adds `MG_BLE_TXPWR_MISS_STEP` (6 dB) to a per-connection penalty subtracted from the RSSI rule's
+    attenuation (never past full power). `MG_BLE_TXPWR_MISS_FULL` (3) in a row put the connection at full power (the
+    penalty becomes the whole attenuation, so it comes back at the decay rate too; fewer than 3 when full power would
+    otherwise come later than half the supervision timeout after the peripheral latency). The penalty falls 1 dB per
+    `MG_BLE_TXPWR_MISS_DECAY` (4) clean events (answered and acknowledged), so the connection does not walk straight
+    back to the level that just failed.
+  - *Empty reply windows are not misses.* Against a test peripheral 23 % of reply windows read empty at every
+    attenuation from 0 to 30 dB (most frames at full power), the peer NACKed 6 frames in 27,000, and 12 % of the
+    replies we did catch failed CRC: our receiver loses replies, and more power cannot fix that. Counting them as misses pinned the link at 2-3 dB mean attenuation
+    instead of the 24 dB floor. Empty windows (and replies that fail CRC) neither break nor extend a NACK run and
+    neither reset nor advance the clean count. A reply that fails CRC is not a miss either: the peer synchronised on
+    our access address and answered at T_IFS, so it heard us; the SN stays pending, so the peer's next good frame's
+    NESN decides (counted apart, `n_miss_crc`).
+  - *Silence guard*: a peer that cannot synchronise on us at all sends nothing, so a deep fade shows only as empty
+    windows. `MG_BLE_TXPWR_SILENT_RUN` (8) consecutive events in which the window after our frame stayed empty
+    (after the events the peer may skip under its peripheral latency; fewer when half the supervision timeout after
+    the latency is shorter: at 30 ms / 720 ms that half is 12 events) put the connection at full power through a
+    separate guard penalty. It falls `MG_BLE_TXPWR_SILENT_BACK` (3 dB) per answered event, so a trip that was our
+    receiver's doing costs a few events. With our receiver missing 22 % of replies at random a trip is about
+    0.22^8 per event (3 in 10^6 events in the native test, once in ~8 hours at 33 events/s). A reply that fails CRC
+    ends the run (the peer is listening).
+  - Not counted by either rule: deaf channels (no receiver, data channels 27-36), frames the arbiter refused or the
+    LL cancelled, and the central's frame missed at the start of an event (as peripheral: an empty anchor window is
+    our receiver's loss; the central's NESN says whether it got our last frame). Empty windows are still counted by
+    cause (`n_miss_wfr`, inside `n_miss` = wfr + nack) for telemetry.
+- **Switch**: syscfg `MG_BLE_TXPWR_POLICY` (on by default), and the port's vendor command 0xFFF1
+  (`nimble/transport/sdrsoc_mbox`). With no parameters it only reads. With 1, 3, 4, 5 or 10 bytes it sets: policy
+  on or off, target dBm (int8), the peer's assumed dBm (int8), the floor in dB, and the RSSI line: slope in dB per
+  code x 256 (uint16 LE, 1..1023) and offset in dB at code 0 x 256 (int32 LE, -200..+50 dB). The 5-byte form is the
+  4-byte one plus our full-scale output in dBm (int8, -40..+40); only it sets that. A new line remaps the
+  stored per-connection RSSI averages, so the RSSI rule sees the new scale at once. Any other length or an
+  out-of-range value answers 0x12 and changes nothing. A 41-byte form, `0x80` then 40 int8, loads the
+  per-RF-channel RSSI corrections in dB (index = RF channel, 2402 + 2n MHz; -32..+32), added after the line; nothing
+  else changes (the stored averages follow at the averaging rate). Command Complete returns 87 bytes (older
+  firmware: the first 12, or the first 66):
+
+  | bytes | field |
+  |---|---|
+  | 0 | hw: the image has the TX scale |
+  | 1 | policy on |
+  | 2, 3 | target dBm, the peer's assumed dBm (int8) |
+  | 4 | floor dB |
+  | 5 | the LL's attenuation (0xFC02 level) |
+  | 6 | the last connection frame's policy attenuation |
+  | 7 | the last frame's attenuation |
+  | 8..11 | n_fade: trips to full power (`MG_BLE_TXPWR_MISS_FULL` NACKs in a row, or the silence guard), uint32 LE |
+  | 12..13 | RSSI slope, dB per code x 256, uint16 LE |
+  | 14..17 | RSSI offset, dB at code 0 x 256, int32 LE |
+  | 18 | RSSI average of the connection the last frame went to or came from, dBm (int8; 0x7F = none) |
+  | 19 | frames in that average (saturates at 255) |
+  | 20 | that connection's penalty in force, dB: the larger of the miss penalty (NACK runs) and the silence guard's |
+  | 21 | that connection's RSSI-rule attenuation before the penalty, dB (frames go out at max(0, [21] - [20])) |
+  | 22..25 | n_miss: missed connection events by cause (67..70 + 71..74), all connections, uint32 LE; only the NACKs feed the miss penalty |
+  | 26..65 | the per-RF-channel RSSI corrections, dB, int8 |
+  | 66 | full-scale output, dBm (int8) |
+  | 67..70, 71..74 | n_miss split by cause: empty reply window (silence guard only), NESN NACK (uint32 LE each; their sum is n_miss) |
+  | 75..78 | n_miss_crc: replies to our frames that failed CRC (not misses), uint32 LE |
+  | 79..82 | n_conn_tx: connection-event frames that went out, all connections, uint32 LE |
+  | 83..86 | conn_att_sum: their attenuations summed, dB, uint32 LE (wraps; differences over a window give the mean) |
+
+  Bytes 79..86 mark connection frames, which the gateware's own transmit results cannot tell apart: those count
+  adverts and SCAN_REQs sent during a connection together with the connection frames.
+
+  The miss rule's and the silence guard's knobs are syscfg only. Turning the policy off clears the per-connection state (bytes 18..21).
+- **Without the gateware scale** (an older image) only 0 dBm exists: `_round` returns 0, `_set` below 0 dBm
+  is refused and counted, and turning on the policy answers 0x11 (unsupported). Nothing reports a level the radio
+  does not produce.
+- RSSI: BleRx's log code (8 codes per octave of amplitude) on a straight line, dBm = (code x slope + offset) / 256.
+  The default line is a host-side over-the-air calibration of the development board, fitted at receive gain 40
+  near the LO (0.7499 dB per code, -99.41 dB at code 0, within 0.68 dB over codes 40..131 on RF channel 13), plus a per-RF-channel
+  correction for the calibration's ~9 dB tilt across the band (defaults: the gain-40 residuals, so every channel is
+  within 1 dB of the calibration). The host re-fits both for the gain in use and sends them with the 10- and 41-byte
+  0xFFF1 forms (best at start-up, after a firmware load and on every gain change).
+
+`make txpwr-test` is a unit test of the policy: the driver compiled with the LL and MMIO stubbed and driven through
+its real ISRs (both rules, both roles, the not-counted cases, the 0xFFF1 reply; cases T1-T9). `make smoke` checks the
+vendor commands and the attenuation in each `BLE_SET` (advertising at the 0xFC02 level, latched at Set Advertising
+Parameters), with and without the scale (`--no-txscale`).
+
 ## Timing budget
 
 | measurement | value | how it was measured |
@@ -96,7 +208,9 @@ Native, against the simulated SoC:
 
 ```
 make native
-make smoke          # HCI bring-up, LE Encrypt against the cryptography package, advertising and scanning
+make smoke          # HCI bring-up, LE Encrypt against the cryptography package, advertising and scanning,
+                    # transmit power (vendor commands, BLE_SET attenuation), also against an image without the scale
+make txpwr-test     # the per-connection transmit power policy, the driver with the LL stubbed
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
 ```
 
@@ -113,7 +227,7 @@ it also works as `make -f <tree>/porting/examples/sdrsoc/Makefile rv32` from any
 a submodule of another project. `NIMBLE` defaults to the root of the tree the Makefile is in, and `OUT` to `build/`
 next to the Makefile. Both can be overridden, for example `OUT=/path/to/out`.
 
-The default rv32 build is 51,510 bytes of text, 86 of data and 23,458 of bss including a 4 KB stack: about
+The default rv32 build is 52,422 bytes of text, 94 of data and 23,498 of bss including a 4 KB stack: about
 75 KB of the 256 KB RAM. `__FILE__` strings in assert messages are recorded relative to the tree root through
 `PREFIX_MAP`, so the image does not depend on where the tree is checked out.
 
@@ -132,7 +246,7 @@ make rv32 PUBLIC_ADDR=0x02AABBCCDDEE                  # public BD_ADDR at boot (
 - No LL privacy yet (no resolvable private address resolution in the PHY).
 - The RNG is a ring-oscillator TRNG with von Neumann debiasing and SP 800-90B health tests in the fabric. Its
   min-entropy is still to be measured on the board, and there is no DRBG conditioner in firmware yet.
-- RSSI is a placeholder scale; the host is expected to calibrate it.
+- RSSI is a straight-line fit of the host's calibration (see "Transmit power"); the host re-sends it per gain.
 - The manufacturer ID is NimBLE's default.
 
 ## Related projects

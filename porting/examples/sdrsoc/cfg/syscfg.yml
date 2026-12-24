@@ -49,6 +49,7 @@ syscfg.vals:
     BLE_TRANSPORT_ACL_COUNT: 8
     BLE_TRANSPORT_ACL_SIZE: 251
     BLE_TRANSPORT_EVT_COUNT: 4
+    BLE_TRANSPORT_EVT_SIZE: 96           # vendor command 0xFFF1's Command Complete is 93 bytes (2 + 4 + 87); NimBLE's default is 70
     BLE_TRANSPORT_EVT_DISCARDABLE_COUNT: 16
 
     # mynewt-core (kernel/os) settings the controller reads

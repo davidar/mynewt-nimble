@@ -28,6 +28,8 @@
 #define   MG_IRQ_MBOX_TX      (1u << 5)   /* controller -> host mailbox has room (below half) */
 #define MG_SYS_ID           0x0010  /* R: 0x6D675343 "mgSC" */
 #define MG_SYS_SCRATCH      0x0014
+#define MG_X_SYS_STATUS     0x0024  /* R: status bits from the radio gateware (0 on images that predate it) */
+#define   MG_X_SYS_ST_BLE_TXSCALE (1u << 0)   /* BLE_SET [21:16] = the frame's attenuation in dB is applied */
 
 /* ---- timer --------------------------------------------------------------------------------------------- */
 #define MG_TMR_US           0x1000  /* R: us counter; reading it latches SUB and NOW of the same strobe */
@@ -102,7 +104,7 @@
 #define MG_OP_BLE_SLOT      0x12
 #define MG_OP_BLE_PUSH3     0x15
 #define MG_OP_BLE_PUSH1     0x16
-#define MG_OP_BLE_SET       0x17
+#define MG_OP_BLE_SET       0x17    /* [5:0] slot, [8] slot AA/CRC, [9] guard off, [21:16] attenuation dB (0..63) */
 #define MG_OP_BLE_AT        0x18
 #define MG_OP_BLE_IFS       0x19
 #define MG_OP_BLE_CTL       0x1A

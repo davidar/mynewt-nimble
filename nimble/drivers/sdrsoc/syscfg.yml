@@ -10,3 +10,87 @@ syscfg.defs:
             an encrypted T_IFS reply on a ~120 MHz RV32 core (about 93 us per 27-byte PDU against about 16 us
             on the block). The standalone build in porting/examples/sdrsoc sets the macro from AES=hw|sw.
         value: 1
+
+    # BLE transmit power (src/ble_phy.c, porting/examples/sdrsoc/README.md "Transmit power"). Full scale at the
+    # AD9361's TX gain is the LL's 0 dBm; the policy knows its real output (MG_BLE_TXPWR_FULL_DBM) and
+    # attenuates each connection so the peer hears us at MG_BLE_TXPWR_TARGET_DBM, the path loss taken as
+    # MG_BLE_TXPWR_PEER_DBM minus the peer's RSSI here: att = full + rssi - target - peer, 0..MAX_ATT.
+    # With the defaults a peer heard at -55 dBm (a peripheral a few metres away) gets the
+    # 24 dB floor; a peer at -66 dBm or weaker gets less and is heard at the target.
+    MG_BLE_TXPWR_POLICY:
+        description: >
+            Per-connection transmit power from the peer's RSSI, with power given back on missed connection events
+            (on at boot; vendor command 0xFFF1 switches it).
+            Needs the gateware scale (FLAG_BLETXPWR, MG_X_SYS_STATUS [0]); without it every frame is full power.
+        value: 1
+    MG_BLE_TXPWR_TARGET_DBM:
+        description: >
+            The level the peer should receive us at: a -90 dBm sensitivity plus a 20 dB margin (the spec's
+            reference sensitivity); with the uncertainties of full scale and the peer's power (+-8 dB) the worst
+            case is about -78 dBm.
+        value: -70
+    MG_BLE_TXPWR_PEER_DBM:
+        description: >
+            The peer's assumed transmit power, for the path loss (most BLE peripherals send 0 to +6 dBm, and
+            many send no TX Power AD). The peer's own power: our full scale is MG_BLE_TXPWR_FULL_DBM.
+        value: 0
+    MG_BLE_TXPWR_FULL_DBM:
+        description: >
+            Our full-scale output at the AD9361 TX gain in use, in dBm referred to our own RX scale (so the TX/RX
+            antenna asymmetry is folded in). The default, +19.5 +-5.5, came from a reciprocity measurement
+            against a mains-powered Thread router on the development board. Re-derive it when TX gain, antennas or the TX chain change; the
+            host can set it at run time (0xFFF1 5-byte form). Only the policy uses it.
+        value: 20
+    MG_BLE_TXPWR_MAX_ATT:
+        description: >
+            The policy's floor: at most this many dB below full scale (the gateware goes to 63). 24: the deepest
+            cap measured clean against a test peripheral, past the clipping knee (our receiver's clipping 9.9 % at 0 dB,
+            4.6 % at 12, 3.8 % at 24) and in the linear part of the TX chain. Raise to 30 only after a search for the
+            link edge finds it 12 dB beyond.
+        value: 24
+    MG_BLE_TXPWR_MIN_FRAMES:
+        description: >
+            Frames heard from a peer (good CRC) before the policy attenuates its connection.
+        value: 4
+
+    # The miss rule, counted in connection events (never in time): an event is missed when the peer's NESN asks for a
+    # frame of ours again (NACK), the one sign that the PEER lost us. An empty reply window is not a miss for the
+    # penalty: against a test peripheral 23 % of windows read empty at every attenuation 0-30 dB against 6 NACKs in 27,000
+    # frames, i.e. our receiver loses replies, and more power cannot fix that. Empty windows feed only the silence guard
+    # (MG_BLE_TXPWR_SILENT_*). Deaf channels, frames the arbiter refused and replies that failed CRC (the peer heard
+    # us) count for neither.
+    MG_BLE_TXPWR_MISS_RUN:
+        description: >
+            Consecutive NACKed events before the penalty starts (MISS_STEP per event from this one on; empty
+            windows in between neither break nor extend the run). 2: an isolated NACK gives nothing back, while a
+            link at its edge fails CRC at the peer in runs and still trips.
+        value: 2
+    MG_BLE_TXPWR_MISS_STEP:
+        description: >
+            dB of power given back to a connection per missed event from the MISS_RUN-th in a row on (a penalty
+            on the RSSI rule's attenuation).
+        value: 6
+    MG_BLE_TXPWR_MISS_FULL:
+        description: >
+            Consecutive NACKed events that send a connection straight to full power (fewer when the supervision
+            timeout is shorter than twice this many events after peripheral latency).
+        value: 3
+    MG_BLE_TXPWR_MISS_DECAY:
+        description: >
+            Clean events (answered and acknowledged, none NACKed) per 1 dB the miss penalty falls back.
+        value: 4
+    MG_BLE_TXPWR_SILENT_RUN:
+        description: >
+            The silence guard: consecutive events in which nothing came back from the peer (empty reply window;
+            not counting the events peripheral latency lets it skip) that send the connection to full power. A
+            peer that cannot synchronise on us sends nothing, so a deep fade shows only as empty windows. Fewer
+            when half the supervision timeout after latency is shorter (720 ms at 30 ms: 12 events, so 8 holds).
+            8: with our receiver missing 23 % of replies at random (as measured against a test peripheral) a false trip is 0.23^8,
+            about once an hour at 33 events/s; 3 in a row (the old rule) was 1 % of events.
+        value: 8
+    MG_BLE_TXPWR_SILENT_BACK:
+        description: >
+            dB the silence guard's penalty falls per answered event (a good reply that acknowledges us), so a
+            trip that was our receiver's doing costs a few events (8 for the 24 dB floor), not the miss
+            penalty's 1 dB per MISS_DECAY events. A real fade that persists trips the guard again.
+        value: 3

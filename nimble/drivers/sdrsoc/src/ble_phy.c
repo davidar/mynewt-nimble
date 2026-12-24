@@ -13,6 +13,13 @@
  *   the capture block's OPEN/CLOSE stamps on SOF; no SOF by CLOSE raises RX_WFR.
  * - AES-CCM is done here (ccm_hw.c on the fabric AES block, or ble_ccm.c in software with AES=sw): encrypt
  *   in ble_phy_tx before pushing, decrypt + MIC check at RX_END before ble_ll_rx_end.
+ * - Transmit power: a per-frame digital attenuation, BLE_SET [21:16] in dB, applied by the gateware to BleTx's samples
+ *   (gateware FLAG_BLETXPWR; MG_X_SYS_STATUS [0] says the image has it). Full scale at the AD9361's TX gain
+ *   is NimBLE's 0 dBm for the LL's level (ble_phy_tx_power_set, the ceiling); the per-connection policy knows what
+ *   full scale really radiates (full_dbm, referred to our RX scale) and in a
+ *   connection event attenuates further from the peer's RSSI, giving power back when the peer NACKs our frames in
+ *   a row or nothing comes back for long (txpwr_* below, README.md "Transmit power"). An image without the scale
+ *   offers 0 dBm only, so nothing reports a level the radio does not produce.
  */
 #include <assert.h>
 #include <string.h>
@@ -22,6 +29,8 @@
 #include "nimble/ble.h"
 #include "controller/ble_phy.h"
 #include "controller/ble_ll.h"
+#include "controller/ble_ll_conn.h"
+#include "ble/mg_txpwr.h"
 #include "sdrsoc/arch.h"
 #include "ble_ccm.h"
 
@@ -38,8 +47,71 @@
 
 struct mg_phy_stats {
     uint32_t tx_good, tx_late, tx_fail, tx_bytes, rx_hdr, rx_end, rx_crc_err, rx_mic_err, rx_aborts, wfr, deaf;
+    uint32_t tx_att_frames;         /* frames sent with an attenuation > 0 */
+    uint32_t txpwr_no_hw;           /* power requests below 0 dBm refused: the image has no TX scale */
 } g_mg_phy_stats;
 
+/* ---- transmit power ----------------------------------------------------------------------------------------- */
+#define ATT_MAX 63                  /* BLE_SET [21:16] */
+extern struct ble_ll_conn_sm *g_ble_ll_conn_cur_sm;     /* ble_ll_conn.c (ble_ll_conn_priv.h is not public) */
+
+struct mg_txpwr g_mg_txpwr = {
+    .policy = MYNEWT_VAL(MG_BLE_TXPWR_POLICY),
+    .target_dbm = MYNEWT_VAL(MG_BLE_TXPWR_TARGET_DBM),
+    .peer_dbm = MYNEWT_VAL(MG_BLE_TXPWR_PEER_DBM),
+    .full_dbm = MYNEWT_VAL(MG_BLE_TXPWR_FULL_DBM),
+    .max_att = MYNEWT_VAL(MG_BLE_TXPWR_MAX_ATT),
+};
+
+/* per connection. Two rules set the attenuation of its frames:
+ * - RSSI rule: the peer's RSSI, smoothed, gives the attenuation at which it hears us at target_dbm (att: rises 1 dB
+ *   per frame heard, falls at once).
+ * - miss rule: a penalty subtracted from that, counted in connection events, never in time. A missed event is a frame
+ *   of ours the peer's NESN asks for again (NACK): evidence that the PEER lost us, the only kind more power can fix.
+ *   MISS_RUN consecutive missed events add MISS_STEP dB, each further one too; MISS_FULL in a row (fewer if the
+ *   supervision timeout is short) send the connection back to full power (the penalty becomes the whole attenuation);
+ *   the penalty falls 1 dB per MISS_DECAY clean events. A single miss between hits gives nothing back.
+ * - silence guard: an empty reply window (WFR) is no evidence about the peer on its own. Against a test peripheral 23 % of
+ *   windows read empty at every attenuation from 0 to 30 dB, while the peer NACKed 6 frames in 27,000: our receiver
+ *   misses replies. But a peer that cannot synchronise on us at all sends
+ *   nothing, so a deep fade is all WFR. Hence: SILENT_RUN consecutive events in which nothing came back (beyond the
+ *   events peripheral latency excuses; fewer if the supervision timeout is short) send the connection to full power
+ *   through a separate guard penalty, which falls SILENT_BACK dB per answered event, so a trip caused by our own
+ *   receiver costs a few events, not the miss penalty's slow decay. Empty windows touch neither the miss run nor the
+ *   clean count.
+ *   Not misses at all: deaf channels, refused or cancelled frames, and a reply that fails CRC (the peer synchronised
+ *   on our access address and answered at T_IFS, so it heard us; whether it got the payload is its next NESN's to
+ *   say; it also ends a silent run). A peripheral's empty anchor window (the central's frame not heard) is our
+ *   receiver's loss and does not count either; the central's NESN covers whether it got our last frame. */
+#define EV_SEEN 1u
+#define EV_HIT 2u
+#define EV_MISS 4u
+#define EV_WFR 8u
+#define EV_CRC 16u
+#define SN_PEND 2u                  /* sn_pend: bit 1 = an ack is outstanding for a frame of ours, bit 0 = its SN */
+static struct txpwr_conn {
+    const struct ble_ll_conn_sm *sm;
+    int16_t rssi_q4;                /* RSSI x 16, exponential average (1/8 per frame) */
+    uint8_t n;                      /* frames averaged (saturates) */
+    uint8_t att;                    /* RSSI rule, dB */
+    uint8_t pen;                    /* miss rule's penalty (NACK runs), dB */
+    uint8_t gpen;                   /* silence guard's penalty, dB; frames go out at att - max(pen, gpen), >= 0 */
+    uint8_t miss_run;               /* consecutive missed (NACKed) events; empty windows leave it alone (saturates) */
+    uint8_t wfr_run;                /* consecutive events whose reply window stayed empty, nothing heard (saturates) */
+    uint8_t clean;                  /* clean events since the miss penalty last fell */
+    uint16_t ev;                    /* connection event the ev_flags are for */
+    uint8_t ev_flags;               /* EV_* */
+    uint8_t sn_pend;                /* SN_PEND | SN of the last frame of ours that went out, until the peer answers */
+} tpc[MYNEWT_VAL(BLE_MAX_CONNECTIONS)];
+static struct txpwr_conn *tpc_last;     /* the connection the last frame went to or came from (0xFFF1 telemetry) */
+
+/* the connection frame in flight (ble_phy_tx -> ble_phy_isr_tx_res -> its reply window) */
+static struct {
+    struct ble_ll_conn_sm *sm;      /* its connection; NULL for a frame outside a connection event */
+    uint8_t sn;                     /* its SN */
+    uint8_t att;                    /* its attenuation, dB */
+    uint8_t await;                  /* it went out and the reply window after it is open */
+} txo;
 static struct {
     uint8_t state;                  /* BLE_PHY_STATE_* */
     uint8_t chan;                   /* BLE channel index 0..39 */
@@ -75,6 +147,229 @@ static struct {
     uint8_t slot_own[MG_BLE_RF_SLOTS];
     struct hal_timer deaf_wfr;      /* window on a channel without a receiver: time out in software */
 } p;
+
+static struct txpwr_conn *tpc_of(const struct ble_ll_conn_sm *sm, int create)
+{
+    struct txpwr_conn *free = NULL;
+    for (unsigned k = 0; k < sizeof(tpc) / sizeof(tpc[0]); k++) {
+        if (tpc[k].sm == sm) {
+            return &tpc[k];
+        }
+        if (!free && !tpc[k].sm) {
+            free = &tpc[k];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    if (!free) {
+        free = &tpc[0];             /* more connection objects than slots cannot happen; reuse rather than fail */
+    }
+    memset(free, 0, sizeof(*free));
+    free->sm = sm;
+    return free;
+}
+
+/* the RSSI rule's attenuation for a peer heard at rssi_dbm: it should hear us at target_dbm, the path loss being
+ * peer_dbm - rssi (the peer at its assumed power), our full scale full_dbm (referred to our RX scale, so the antenna
+ * asymmetry is folded in): att = full + rssi - target - peer */
+static int txpwr_policy_att(int rssi_dbm)
+{
+    int need = g_mg_txpwr.target_dbm + g_mg_txpwr.peer_dbm - rssi_dbm;     /* dBm we must send */
+    int att = g_mg_txpwr.full_dbm - need;
+    if (att < 0) att = 0;
+    if (att > g_mg_txpwr.max_att) att = g_mg_txpwr.max_att;
+    return att;
+}
+
+/* RX end in a connection event, CRC good: fold the frame's RSSI into its connection's average */
+static void txpwr_rx(int8_t rssi)
+{
+    struct ble_ll_conn_sm *sm = g_ble_ll_conn_cur_sm;
+    if (!sm || ble_ll_state_get() != BLE_LL_STATE_CONNECTION) {
+        return;
+    }
+    struct txpwr_conn *c = tpc_of(sm, 0);
+    if (!c || sm->conn_rssi == BLE_LL_CONN_UNKNOWN_RSSI) {
+        c = tpc_of(sm, 1);          /* a new connection (the LL has not yet stored an RSSI for it): start over */
+        memset(c, 0, sizeof(*c));
+        c->sm = sm;
+    }
+    tpc_last = c;
+    if (c->n == 0) {
+        c->rssi_q4 = (int16_t)(rssi * 16);
+    } else {
+        c->rssi_q4 += (int16_t)((rssi * 16 - c->rssi_q4) / 8);
+    }
+    if (c->n < 255) {
+        c->n++;
+    }
+    int want = c->n >= MYNEWT_VAL(MG_BLE_TXPWR_MIN_FRAMES) ? txpwr_policy_att(c->rssi_q4 / 16) : 0;
+    if (want < c->att) {
+        c->att = (uint8_t)want;     /* more power: at once */
+    } else if (want > c->att) {
+        c->att++;                   /* less power: 1 dB per frame heard */
+    }
+}
+
+/* n, or fewer so that full power comes within half the supervision timeout after the events a peer may skip under
+ * peripheral latency */
+static unsigned txpwr_budget(const struct ble_ll_conn_sm *sm, unsigned n)
+{
+    if (sm->conn_itvl) {
+        unsigned ev_tmo = (unsigned)sm->supervision_tmo * 8u / sm->conn_itvl;   /* 10 ms / 1.25 ms units */
+        unsigned half = ev_tmo / 2, lat = sm->periph_latency;
+        unsigned budget = half > lat ? half - lat : 1;
+        if (n > budget) n = budget;
+    }
+    return n ? n : 1;
+}
+
+/* consecutive NACKed events that send a connection to full power */
+static unsigned txpwr_nfull(const struct ble_ll_conn_sm *sm)
+{
+    return txpwr_budget(sm, MYNEWT_VAL(MG_BLE_TXPWR_MISS_FULL));
+}
+
+/* consecutive silent events (beyond peripheral latency) that send a connection to full power: the silence guard */
+static unsigned txpwr_nsilent(const struct ble_ll_conn_sm *sm)
+{
+    return txpwr_budget(sm, MYNEWT_VAL(MG_BLE_TXPWR_SILENT_RUN));
+}
+
+static uint8_t txpwr_pen(const struct txpwr_conn *c) { return c->pen > c->gpen ? c->pen : c->gpen; }
+
+enum { TXO_HIT, TXO_MISS, TXO_WFR, TXO_CRC };
+
+/* what became of a frame of ours on connection sm: answered and acknowledged (HIT), NACKed by the peer's NESN (MISS),
+ * its reply window stayed empty (WFR: counted, and feeds only the silence guard), or the reply failed CRC (CRC:
+ * counted apart, not a miss; it proves the peer is listening, so it ends a run of empty windows, but leaves the miss
+ * run and the clean count alone: the peer's next NESN decides whether our frame got through). At most one miss and
+ * one empty window per event count. */
+static void txpwr_outcome(struct ble_ll_conn_sm *sm, int what)
+{
+    if (!sm || sm->conn_rssi == BLE_LL_CONN_UNKNOWN_RSSI) {
+        return;                     /* not heard yet: full power anyway, and txpwr_rx starts the state afresh */
+    }
+    struct txpwr_conn *c = tpc_of(sm, 0);
+    if (!c) {
+        return;
+    }
+    if (!(c->ev_flags & EV_SEEN) || c->ev != sm->event_cntr) {
+        c->ev = sm->event_cntr;
+        c->ev_flags = EV_SEEN;
+    }
+    if (what == TXO_CRC) {
+        c->wfr_run = 0;
+        if (!(c->ev_flags & EV_CRC)) {
+            c->ev_flags |= EV_CRC;
+            g_mg_txpwr.n_miss_crc++;
+        }
+        return;
+    }
+    if (what == TXO_WFR) {
+        if (c->ev_flags & EV_WFR) {
+            return;                 /* one empty window per event */
+        }
+        c->ev_flags |= EV_WFR;
+        if (c->wfr_run < 255) c->wfr_run++;
+        if (c->wfr_run <= sm->periph_latency) {
+            return;                 /* the peer may skip this many events */
+        }
+        g_mg_txpwr.n_miss++;        /* counted by cause (telemetry), but no evidence against the peer by itself */
+        g_mg_txpwr.n_miss_wfr++;
+        if (c->wfr_run - sm->periph_latency == txpwr_nsilent(sm)) {
+            if (c->att > txpwr_pen(c)) {
+                g_mg_txpwr.n_fade++;    /* back to full power */
+            }
+            c->gpen = c->att;       /* nothing heard for SILENT_RUN events: full power before the supervision timeout */
+        }
+        return;
+    }
+    c->wfr_run = 0;                 /* the peer answered: it is listening */
+    if (what == TXO_HIT) {
+        c->miss_run = 0;
+        if (!(c->ev_flags & (EV_HIT | EV_MISS))) {
+            if (c->pen && ++c->clean >= MYNEWT_VAL(MG_BLE_TXPWR_MISS_DECAY)) {
+                c->pen--;
+                c->clean = 0;
+            }
+            unsigned back = MYNEWT_VAL(MG_BLE_TXPWR_SILENT_BACK);
+            c->gpen = (uint8_t)(c->gpen > back ? c->gpen - back : 0);   /* the guard gives way fast */
+        }
+        c->ev_flags |= EV_HIT;
+        return;
+    }
+    if (c->ev_flags & EV_MISS) {
+        return;
+    }
+    c->ev_flags |= EV_MISS;
+    c->clean = 0;
+    g_mg_txpwr.n_miss++;
+    g_mg_txpwr.n_miss_nack++;
+    if (c->miss_run < 255) c->miss_run++;
+    if (c->miss_run >= txpwr_nfull(sm)) {
+        if (c->miss_run == txpwr_nfull(sm) && c->att > txpwr_pen(c)) {
+            g_mg_txpwr.n_fade++;    /* back to full power */
+        }
+        c->pen = c->att;            /* the whole attenuation as penalty: it comes back at the decay rate, as after a
+                                     * shorter run, not at the RSSI rule's 1 dB per frame */
+    } else if (c->miss_run < MYNEWT_VAL(MG_BLE_TXPWR_MISS_RUN)) {
+        /* an isolated miss (so far): no penalty, only the clean count starts again (above) */
+    } else {
+        unsigned pen = c->pen + MYNEWT_VAL(MG_BLE_TXPWR_MISS_STEP);
+        c->pen = (uint8_t)(pen > c->att ? c->att : pen);    /* no penalty beyond full power */
+    }
+}
+
+/* RX end in a connection event, CRC good, header byte hdr: the peer's NESN acknowledges our last frame that went out
+ * (HIT) or asks for it again (MISS). This covers the peripheral too, whose frame usually ends the event: the central's
+ * first frame of the next event carries the answer. */
+static void txpwr_rx_ack(uint8_t hdr)
+{
+    struct ble_ll_conn_sm *sm = g_ble_ll_conn_cur_sm;
+    txo.await = 0;
+    if (!sm || ble_ll_state_get() != BLE_LL_STATE_CONNECTION) {
+        return;
+    }
+    struct txpwr_conn *c = tpc_of(sm, 0);
+    if (!c || !(c->sn_pend & SN_PEND)) {
+        return;
+    }
+    uint8_t nesn = (hdr >> 2) & 1;  /* BLE_LL_DATA_HDR_NESN_MASK */
+    uint8_t sn = c->sn_pend & 1;
+    c->sn_pend = 0;
+    txpwr_outcome(sm, nesn != sn ? TXO_HIT : TXO_MISS);
+}
+
+/* the attenuation for the frame about to go out: the LL's level, and in a connection the policy's, whichever is
+ * lower power; full power while the policy is off, the image has no scale, or the peer was not heard yet */
+static uint8_t txpwr_frame_att(void)
+{
+    struct ble_ll_conn_sm *sm = g_ble_ll_conn_cur_sm;
+    if (sm && ble_ll_state_get() == BLE_LL_STATE_CONNECTION) {
+        struct txpwr_conn *c = tpc_of(sm, 0);
+        if (c) {
+            tpc_last = c;           /* telemetry only (0xFFF1 reply) */
+        }
+    }
+    if (!g_mg_txpwr.hw) {
+        return 0;
+    }
+    uint8_t att = g_mg_txpwr.base_att;
+    if (g_mg_txpwr.policy && sm && ble_ll_state_get() == BLE_LL_STATE_CONNECTION) {
+        struct txpwr_conn *c = tpc_of(sm, 0);
+        if (!c || sm->conn_rssi == BLE_LL_CONN_UNKNOWN_RSSI) {
+            g_mg_txpwr.conn_att = 0;
+        } else {
+            uint8_t pen = txpwr_pen(c);
+            uint8_t eff = c->att > pen ? (uint8_t)(c->att - pen) : 0;
+            g_mg_txpwr.conn_att = eff;
+            if (eff > att) att = eff;
+        }
+    }
+    return att;
+}
 
 static uint32_t rxbuf[(MG_RXC_BUF_LEN + 3) / 4];   /* word aligned, as ble_phy_rxpdu_copy wants */
 static uint8_t txbuf[2 + BLE_PHY_MAX_PDU_LEN + 4];
@@ -175,6 +470,7 @@ static void deaf_wfr_cb(void *arg)
     if (p.state == BLE_PHY_STATE_RX && !p.rx_started) {
         p.state = BLE_PHY_STATE_IDLE;
         g_mg_phy_stats.wfr++;
+        txo.await = 0;              /* a channel without a receiver: says nothing about the link */
         ble_ll_wfr_timer_exp(NULL);
     }
 }
@@ -189,6 +485,9 @@ int ble_phy_init(void)
     p.rx_maxlen = 255;
     p.hdr_mask = 0xE3;                                         /* BLE_LL_PDU_HEADERMASK_DATA */
     hal_timer_set_cb(0, &p.deaf_wfr, deaf_wfr_cb, NULL);
+    g_mg_txpwr.hw = (mg_rd(MG_X_SYS_STATUS) & MG_X_SYS_ST_BLE_TXSCALE) != 0;
+    g_mg_txpwr.base_att = 0;
+    memset(tpc, 0, sizeof(tpc));
     cmd((uint32_t)MG_OP_BLE_CTL << 24 | 1u);                 /* cancel anything armed */
     cmd((uint32_t)MG_OP_BLE_SLOT << 24 | 7u << 21 | 31u << 16);   /* all slots back to the shared AA/CRC */
     mg_wr(MG_RXC_CTRL, 0);
@@ -262,7 +561,7 @@ void ble_phy_set_txend_cb(ble_phy_tx_end_func cb, void *arg)
 
 int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
 {
-    uint8_t hdr;
+    uint8_t hdr, att;
     uint32_t t;
     unsigned len, n;
 
@@ -283,6 +582,8 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
     p.tx_at_valid = 0;
     p.rx_eof_valid = 0;
     rx_disarm();
+    txo.await = 0;
+    att = txpwr_frame_att();        /* before the PDU: the lead check below then covers it */
 
     len = pducb(&txbuf[2], pducb_arg, &hdr);
     txbuf[0] = hdr;
@@ -309,12 +610,20 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
             k += 1;
         }
     }
-    cmd((uint32_t)MG_OP_BLE_SET << 24 | (uint32_t)(MG_SRC_BLE0 + p.slot) | 1u << 8);   /* slot's AA / CRC init */
+    /* slot's AA / CRC init, and the frame's attenuation */
+    cmd((uint32_t)MG_OP_BLE_SET << 24 | (uint32_t)(MG_SRC_BLE0 + p.slot) | 1u << 8 | (uint32_t)att << 16);
     cmd((uint32_t)MG_OP_BLE_AT << 24 | t);
     p.tx_armed = 1;
     p.tx_T = t;
     p.tx_air_us = (uint16_t)((1 + 4 + n + 3) * 8);
     p.state = BLE_PHY_STATE_TX;
+    txo.sm = ble_ll_state_get() == BLE_LL_STATE_CONNECTION ? g_ble_ll_conn_cur_sm : NULL;
+    txo.sn = (hdr >> 3) & 1;        /* BLE_LL_DATA_HDR_SN_MASK */
+    txo.att = att;
+    g_mg_txpwr.last_att = att;
+    if (att) {
+        g_mg_phy_stats.tx_att_frames++;
+    }
     g_mg_phy_stats.tx_good++;
     g_mg_phy_stats.tx_bytes += n;
     return BLE_ERR_SUCCESS;
@@ -332,12 +641,23 @@ void ble_phy_isr_tx_res(void)
             continue;                       /* stale (cancelled earlier) or the "sent" half of a pair */
         }
         p.tx_armed = 0;
+        uint8_t trans = p.trans;
+        txo.await = 0;
         if (st != MG_ST_DONE) {
             g_mg_phy_stats.tx_fail++;       /* busy / guard / late / preempted: the peer heard nothing; the LL
-                                             * treats it like a lost packet (no response -> wfr) */
+                                             * treats it like a lost packet (no response -> wfr). Not the link's
+                                             * fault: the transmit power policy does not count it */
+        } else if (txo.sm) {
+            g_mg_txpwr.n_conn_tx++;         /* 0xFFF1 [79..86]: the connection frames' attenuation, which the
+                                             * source-55 result words cannot tell apart from adverts / SCAN_REQs */
+            g_mg_txpwr.conn_att_sum += txo.att;
+            struct txpwr_conn *c = tpc_of(txo.sm, 0);
+            if (c) {
+                c->sn_pend = (uint8_t)(SN_PEND | txo.sn);   /* the peer's next NESN says whether it got this */
+            }
+            txo.await = trans == BLE_PHY_TRANSITION_TO_RX;
         }
         p.state = BLE_PHY_STATE_IDLE;
-        uint8_t trans = p.trans;
         p.trans = BLE_PHY_TRANSITION_NONE;
         if (p.txend_cb) {
             p.txend_cb(p.txend_arg);
@@ -374,11 +694,32 @@ void ble_phy_isr_rx_hdr(void)
     }
 }
 
-/* RSSI: BleRx's log code -> dBm. Placeholder line; the host sets the real one per RX gain (its own calibration). */
-int16_t g_mg_rssi_offset = -110;
-static int8_t rssi_dbm(uint32_t code)
+/* RSSI: BleRx's log code (8 codes per octave of amplitude) -> dBm on a straight line, dBm = (code * slope_q8 +
+ * offset_q8) / 256 rounded. The host fits the line to its over-the-air RSSI calibration
+ * for the receive gain in use and sends it with 0xFFF1 (10-byte form). The defaults are that fit at gain 40 on RF
+ * channel 13 (2428 MHz, next to the LO) over codes 40..131 (above 131 the calibration clamps at 0 dBm): 0.7499 dB per
+ * code, -99.41 dB at code 0, within 0.68 dB of the calibration there (its own 1 dB rounding included). Codes below ~40 (the
+ * linear part of the log code, and the receiver's floor) read low on this line (code 0: -99 against the calibration's -95): weaker
+ * than about -70 dBm at gain 40, where the policy wants full power anyway.
+ * The calibration tilts ~9 dB across the band (its per-channel offsets), so a per-RF-channel correction in dB is added
+ * (g_mg_rssi_chcorr, index = RF channel, 2402 + 2 n MHz; host-loaded with 0xFFF1's 41-byte form). The defaults are
+ * the mean residual of the gain-40 calibration against the line per channel (rounded): with them every channel is
+ * within 1 dB of the calibration over its unclamped codes 40.., against up to 9 dB without. */
+#define MG_RSSI_SLOPE_Q8_DEF 192
+#define MG_RSSI_OFFSET_Q8_DEF (-25449)
+uint16_t g_mg_rssi_slope_q8 = MG_RSSI_SLOPE_Q8_DEF;
+int32_t g_mg_rssi_offset_q8 = MG_RSSI_OFFSET_Q8_DEF;
+static int32_t div_round(int32_t a, int32_t b) { return a >= 0 ? (a + b / 2) / b : -((-a + b / 2) / b); }   /* b > 0 */
+static int floor_div256(int32_t v) { return v >= 0 ? (int)(v >> 8) : -(int)((-(v + 1)) >> 8) - 1; }
+#define MG_RSSI_NCH 40
+int8_t g_mg_rssi_chcorr[MG_RSSI_NCH] = {1, 1, 1, 0, 0, 0, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7,
+                                        8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+static int8_t rssi_dbm(uint32_t code, int rf)
 {
-    int v = (int)(code & 0xFFFF) / 2 + g_mg_rssi_offset;
+    int v = floor_div256((int32_t)(code & 0xFFFF) * g_mg_rssi_slope_q8 + g_mg_rssi_offset_q8 + 128);
+    if (rf >= 0 && rf < MG_RSSI_NCH) {
+        v += g_mg_rssi_chcorr[rf];
+    }
     return (int8_t)(v < -127 ? -127 : v > 20 ? 20 : v);
 }
 
@@ -399,10 +740,12 @@ void ble_phy_isr_rx_end(void)
     p.rx_eof_valid = 1;
     p.rx_started = 0;
     p.state = BLE_PHY_STATE_IDLE;
-    p.rxhdr.rxinfo.rssi = rssi_dbm(mg_rd(MG_RXC_RSSI));
+    p.rxhdr.rxinfo.rssi = rssi_dbm(mg_rd(MG_RXC_RSSI), p.rf);
     g_mg_phy_stats.rx_end++;
     if (st & (1u << 4)) {
         p.rxhdr.rxinfo.flags |= BLE_MBUF_HDR_F_CRC_OK;
+        txpwr_rx(p.rxhdr.rxinfo.rssi);
+        txpwr_rx_ack(b[0]);
         if (p.enc && len > 4) {
             uint8_t nonce[13];
             ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
@@ -414,7 +757,11 @@ void ble_phy_isr_rx_end(void)
         }
     } else {
         g_mg_phy_stats.rx_crc_err++;
+        if (txo.await) {
+            txpwr_outcome(txo.sm, TXO_CRC);     /* our frame's reply failed CRC: counted, not a miss */
+        }
     }
+    txo.await = 0;
     ble_ll_rx_early_end(b, &p.rxhdr);
     p.trans = BLE_PHY_TRANSITION_NONE;
     if (ble_ll_rx_end(b, &p.rxhdr) < 0) {
@@ -428,6 +775,10 @@ void ble_phy_isr_rx_wfr(void)
     if (p.state == BLE_PHY_STATE_RX && !p.rx_started) {
         p.state = BLE_PHY_STATE_IDLE;
         g_mg_phy_stats.wfr++;
+        if (txo.await) {
+            txo.await = 0;
+            txpwr_outcome(txo.sm, TXO_WFR);     /* nothing came back after our frame */
+        }
         ble_ll_wfr_timer_exp(NULL);
     }
 }
@@ -467,6 +818,7 @@ void ble_phy_disable(void)
         p.tx_armed = 0;
     }
     rx_disarm();
+    txo.await = 0;
     p.state = BLE_PHY_STATE_IDLE;
     p.rx_started = 0;
     p.tx_at_valid = 0;
@@ -486,10 +838,159 @@ int ble_phy_rx_started(void) { return p.rx_started; }
 uint8_t ble_phy_max_data_pdu_pyld(void) { return BLE_LL_DATA_PDU_MAX_PYLD; }
 void ble_phy_rx_maxlen_set(uint8_t maxlen) { p.rx_maxlen = maxlen; }
 
-/* Transmit power is the host's (AD9361 TX attenuation); the LL is told a fixed 0 dBm. */
-int ble_phy_tx_power_set(int dbm) { (void)dbm; return 0; }
-int ble_phy_tx_power_round(int dbm) { (void)dbm; return 0; }
-int ble_phy_tx_power_get(void) { return 0; }
+/* Transmit power (see the top of the file): 0 dBm = full scale at the AD9361's TX gain, 1 dB steps down to
+ * -ATT_MAX dBm by the gateware's per-frame scale. Without the scale only 0 dBm exists. */
+int ble_phy_tx_power_round(int dbm)
+{
+    if (dbm >= 0) return 0;
+    if (!g_mg_txpwr.hw) return 0;
+    return dbm < -ATT_MAX ? -ATT_MAX : dbm;
+}
+
+int ble_phy_tx_power_set(int dbm)
+{
+    if (dbm < 0 && !g_mg_txpwr.hw) {
+        g_mg_phy_stats.txpwr_no_hw++;
+        g_mg_txpwr.base_att = 0;
+        return -1;                  /* the LL ignores the return; the level stays 0 dBm and _get says so */
+    }
+    g_mg_txpwr.base_att = (uint8_t)(-ble_phy_tx_power_round(dbm));
+    return 0;
+}
+
+int ble_phy_tx_power_get(void) { return -(int)g_mg_txpwr.base_att; }
+
+/* vendor command 0xFFF1. Parameters: none (read), or [0] policy on/off, optionally [1] target dBm (int8), [2] peer's
+ * assumed dBm (int8), [3] the policy's floor in dB (0..ATT_MAX), [4..5] the RSSI line's slope, dB per code x 256
+ * (uint16 LE, 1..MG_RSSI_SLOPE_MAX), [6..9] its offset, dB at code 0 x 256 (int32 LE, MG_RSSI_OFF_MIN..MG_RSSI_OFF_MAX
+ * x 256); dBm = (code * slope + offset) / 256 + the channel's correction (rssi_dbm). Or the 5-byte form: [0..3] as
+ * above and [4] our full-scale output, dBm referred to our RX scale (int8, MG_FULL_MIN..MG_FULL_MAX; only the 5-byte
+ * form sets it, the others leave it). Lengths 0, 1, 3, 4, 5 and 10; or
+ * the table form, 41 bytes: [0] = 0x80 (not a policy byte), [1..40] the per-RF-channel RSSI corrections in dB (int8,
+ * -32..+32; nothing else changes, and the stored averages are left to follow at the averaging rate, since they mix
+ * channels). Anything else, or a value out of range, is 0x12 and changes nothing. A new line remaps the stored
+ * per-connection RSSI averages (back to the code through the old line, forward through the new), so the RSSI rule
+ * sees the new scale at once (its attenuation then moves as the rule says: down at once, up 1 dB per frame heard).
+ * Return (MG_TXPWR_REPLY_LEN = 87 bytes; bytes 0..11 as in the 12-byte reply of older firmware, 0..65 as in the 66-byte
+ * reply of the first telemetry firmware):
+ *   [0] hw  [1] policy  [2] target dBm  [3] peer dBm  [4] floor dB  [5] the LL's attenuation  [6] the last connection
+ *   frame's policy attenuation  [7] the last frame's attenuation  [8..11] n_fade (uint32 LE)
+ *   [12..13] RSSI slope x 256 (uint16 LE)  [14..17] RSSI offset x 256 (int32 LE)
+ *   then for the connection the last frame went to or came from (tpc_last):
+ *   [18] its RSSI average, dBm (int8; 0x7F = none: no connection, or nothing heard on it yet: then [19..21] are 0)
+ *   [19] frames averaged (uint8, saturates at 255)  [20] the penalty in force, dB: the larger of the miss rule's (NACK
+ *   runs) and the silence guard's  [21] the RSSI rule's attenuation, dB, before the penalty (frames go out at
+ *   max(0, [21] - [20]) while the policy is on)
+ *   [22..25] n_miss: missed connection events by cause = [67..70] + [71..74], all connections (uint32 LE); only the
+ *   NACKs feed the miss penalty, empty windows only the silence guard
+ *   [26..65] the per-RF-channel RSSI corrections, dB (int8; index = RF channel).
+ *   [66] full_dbm (int8)  [67..70] n_miss_wfr  [71..74] n_miss_nack (together n_miss)  [75..78] n_miss_crc (replies
+ *   that failed CRC: not misses)  [79..82] n_conn_tx: connection-event frames sent  [83..86] conn_att_sum: their
+ *   attenuations summed, dB (all uint32 LE, all connections; the host takes differences for a mean).
+ * The connection fields are kept while the policy is off (only the attenuation is not applied); turning the policy
+ * off clears them. Turning the policy on without the gateware scale is refused (0x11, unsupported feature): a policy
+ * that cannot act must not look enabled. */
+#define MG_RSSI_SLOPE_MAX 1023          /* < 4 dB per code */
+#define MG_RSSI_OFF_MIN (-200)
+#define MG_RSSI_OFF_MAX 50
+#define MG_FULL_MIN (-40)
+#define MG_FULL_MAX 40
+#define MG_TXPWR_TABLE 0x80
+#define MG_RSSI_CORR_MAX 32
+uint8_t mg_txpwr_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len)
+{
+    uint8_t status = 0;
+    uint16_t slope = len == 10 ? (uint16_t)(in[4] | in[5] << 8) : 0;
+    int32_t off = len == 10 ? (int32_t)((uint32_t)in[6] | (uint32_t)in[7] << 8 | (uint32_t)in[8] << 16 |
+                                        (uint32_t)in[9] << 24) : 0;
+    if (len == 1 + MG_RSSI_NCH && in[0] == MG_TXPWR_TABLE) {
+        for (unsigned k = 0; k < MG_RSSI_NCH; k++) {
+            int v = (int8_t)in[1 + k];
+            if (v < -MG_RSSI_CORR_MAX || v > MG_RSSI_CORR_MAX) status = 0x12;
+        }
+        if (!status) {
+            for (unsigned k = 0; k < MG_RSSI_NCH; k++) g_mg_rssi_chcorr[k] = (int8_t)in[1 + k];
+        }
+    } else if (len == 2 || (len > 5 && len != 10)) {
+        status = 0x12;
+    } else if (len == 5 && ((int8_t)in[4] < MG_FULL_MIN || (int8_t)in[4] > MG_FULL_MAX)) {
+        status = 0x12;
+    } else if (len >= 1 && in[0] > 1) {
+        status = 0x12;
+    } else if (len >= 4 && in[3] > ATT_MAX) {
+        status = 0x12;
+    } else if (len == 10 && (slope < 1 || slope > MG_RSSI_SLOPE_MAX || off < MG_RSSI_OFF_MIN * 256 ||
+                             off > MG_RSSI_OFF_MAX * 256)) {
+        status = 0x12;
+    } else if (len >= 1 && in[0] && !g_mg_txpwr.hw) {
+        status = 0x11;
+    } else if (len >= 1) {
+        g_mg_txpwr.policy = in[0];
+        if (len >= 3) {
+            g_mg_txpwr.target_dbm = (int8_t)in[1];
+            g_mg_txpwr.peer_dbm = (int8_t)in[2];
+        }
+        if (len >= 4) {
+            g_mg_txpwr.max_att = in[3];
+        }
+        if (len == 5) {
+            g_mg_txpwr.full_dbm = (int8_t)in[4];
+        }
+        if (len == 10 && (slope != g_mg_rssi_slope_q8 || off != g_mg_rssi_offset_q8)) {
+            uint32_t irq = mg_irq_save();   /* the RX ISR reads the line and folds into the averages */
+            for (unsigned k = 0; k < sizeof(tpc) / sizeof(tpc[0]); k++) {
+                /* code x 16 under the old line (bounded: |rssi_q4| <= 2032, |offset| <= 51200), then the new line */
+                int32_t code16 = div_round((int32_t)tpc[k].rssi_q4 * 256 - g_mg_rssi_offset_q8 * 16, g_mg_rssi_slope_q8);
+                if (code16 < -16 * 256) code16 = -16 * 256;
+                if (code16 > 16 * 512) code16 = 16 * 512;
+                int32_t q = div_round(code16 * slope + off * 16, 256);
+                tpc[k].rssi_q4 = (int16_t)(q < -127 * 16 ? -127 * 16 : q > 20 * 16 ? 20 * 16 : q);  /* rssi_dbm's range */
+            }
+            g_mg_rssi_slope_q8 = slope;
+            g_mg_rssi_offset_q8 = off;
+            mg_irq_restore(irq);
+        }
+        if (!g_mg_txpwr.policy) {
+            memset(tpc, 0, sizeof(tpc));
+        }
+    }
+    out[0] = g_mg_txpwr.hw;
+    out[1] = g_mg_txpwr.policy && g_mg_txpwr.hw;
+    out[2] = (uint8_t)g_mg_txpwr.target_dbm;
+    out[3] = (uint8_t)g_mg_txpwr.peer_dbm;
+    out[4] = g_mg_txpwr.max_att;
+    out[5] = g_mg_txpwr.base_att;
+    out[6] = g_mg_txpwr.conn_att;
+    out[7] = g_mg_txpwr.last_att;
+    for (int k = 0; k < 4; k++) {
+        out[8 + k] = (uint8_t)(g_mg_txpwr.n_fade >> (8 * k));
+        out[14 + k] = (uint8_t)((uint32_t)g_mg_rssi_offset_q8 >> (8 * k));
+        out[22 + k] = (uint8_t)(g_mg_txpwr.n_miss >> (8 * k));
+        out[67 + k] = (uint8_t)(g_mg_txpwr.n_miss_wfr >> (8 * k));
+        out[71 + k] = (uint8_t)(g_mg_txpwr.n_miss_nack >> (8 * k));
+        out[75 + k] = (uint8_t)(g_mg_txpwr.n_miss_crc >> (8 * k));
+        out[79 + k] = (uint8_t)(g_mg_txpwr.n_conn_tx >> (8 * k));
+        out[83 + k] = (uint8_t)(g_mg_txpwr.conn_att_sum >> (8 * k));
+    }
+    out[66] = (uint8_t)g_mg_txpwr.full_dbm;
+    out[12] = (uint8_t)(g_mg_rssi_slope_q8 & 0xFF);
+    out[13] = (uint8_t)(g_mg_rssi_slope_q8 >> 8);
+    const struct txpwr_conn *c = tpc_last;
+    if (c && c->sm && c->n && c->sm->conn_rssi != BLE_LL_CONN_UNKNOWN_RSSI) {
+        out[18] = (uint8_t)(int8_t)(c->rssi_q4 / 16);
+        out[19] = c->n;
+        out[20] = txpwr_pen(c);
+        out[21] = c->att;
+    } else {
+        out[18] = 0x7F;
+        out[19] = out[20] = out[21] = 0;
+    }
+    for (unsigned k = 0; k < MG_RSSI_NCH; k++) {
+        out[26 + k] = (uint8_t)g_mg_rssi_chcorr[k];
+    }
+    *out_len = MG_TXPWR_REPLY_LEN;
+    return status;
+}
 
 void ble_phy_rfclk_enable(void) {}
 void ble_phy_rfclk_disable(void) {}

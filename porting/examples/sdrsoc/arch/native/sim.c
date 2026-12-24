@@ -170,6 +170,7 @@ uint32_t mg_rd(uint32_t off)
     case MG_IRQ_EN: return irq_en;
     case MG_SYS_ID: return 0x6D675343;
     case MG_SYS_SCRATCH: return scratch;
+    case MG_X_SYS_STATUS: return getenv("MG_NO_TXSCALE") ? 0 : MG_X_SYS_ST_BLE_TXSCALE;   /* an image without the scale */
     case MG_TMR_US: { uint64_t s = samples(); l_us = (uint32_t)(s / 60); l_sub = s % 60; l_now = s & 0xFFFFFF; return l_us; }
     case MG_TMR_SUB: return l_sub;
     case MG_TMR_NOW: return l_now;
