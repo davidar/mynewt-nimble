@@ -102,6 +102,40 @@
 #define MG_AES_RESULT0      0x7030  /* R: RESULT0..3 at 0x7030..0x703C (0 while not VALID) */
 #define MG_AES_SIZE         0x40
 
+/* ---- AES-CCM engine on the same page (AesCcm, a build option of the SoC). AesCcm keeps the 16 MG_AES_* registers above (ID "AES1"; CTRL INIT is
+ * accepted and does nothing) and adds a whole-PDU BLE CCM engine. On Aes128 images CAPS and everything below read 0:
+ * test CAPS == MG_CCM_ID_CCM1 before use. BUF holds {header, length, payload, [MIC]} as 32-bit words (byte 4i+j in
+ * bits [8j+7:8j]), the layout of MG_RXC_BUF and of ble_phy.c's txbuf; writes while BUSY are dropped. ---------- */
+#define MG_CCM_KEY0         0x7000  /* W: KEY0..3 (= MG_AES_KEY0): the CCM key (SK) and the ECB key */
+#define MG_CCM_ECB_BLOCK0   0x7010  /* RW: ECB input (= MG_AES_BLOCK0) */
+#define MG_CCM_ECB_CTRL     0x7020  /* W: [1] NEXT (= MG_AES_CTRL) */
+#define MG_CCM_ECB_STATUS   0x7024  /* R: [0] READY, [1] VALID (= MG_AES_STATUS) */
+#define MG_CCM_ID           0x7028  /* R: 0x41455331 "AES1" (= MG_AES_ID) */
+#define MG_CCM_CAPS         0x702C  /* R: 0x43434D31 "CCM1" when the CCM engine is there, else 0 */
+#define MG_CCM_ECB_RESULT0  0x7030  /* R: RESULT0..3 (= MG_AES_RESULT0) */
+#define MG_CCM_CNT0         0x7040  /* RW: packetCounter[31:0] */
+#define MG_CCM_CNT1         0x7044  /* RW: [6:0] packetCounter[38:32], [7] directionBit */
+#define MG_CCM_IV0          0x7048  /* RW: IV octets 0..3 (octet 0 in [7:0]) */
+#define MG_CCM_IV1          0x704C  /* RW: IV octets 4..7 */
+#define MG_CCM_CTRL         0x7050  /* W: [0] START, [1] DECRYPT, [2] LENUPD (ignored while busy) */
+#define   MG_CCM_CTRL_START   (1u << 0)
+#define   MG_CCM_CTRL_DECRYPT (1u << 1)
+#define   MG_CCM_CTRL_LENUPD  (1u << 2)
+#define MG_CCM_STATUS       0x7054  /* R: [0] BUSY [1] DONE [2] MIC_OK [3] MIC_FAIL [4] LEN_ERR, [31:16] clocks */
+#define   MG_CCM_ST_BUSY      (1u << 0)
+#define   MG_CCM_ST_DONE      (1u << 1)
+#define   MG_CCM_ST_MIC_OK    (1u << 2)
+#define   MG_CCM_ST_MIC_FAIL  (1u << 3)
+#define   MG_CCM_ST_LEN_ERR   (1u << 4)
+#define   MG_CCM_ST_CLOCKS(s) ((s) >> 16)
+#define MG_CCM_HMASK        0x7058  /* RW: [7:0] AAD mask of the header octet (reset 0xE3) */
+#define MG_CCM_IRQ_EN       0x705C  /* RW: [0] irq = DONE & IRQ_EN (the line is not routed to the CPU: poll) */
+#define MG_CCM_BUF          0x7400  /* RW: PDU buffer, 128 words (0x7400..0x75FC) */
+#define MG_CCM_BUF_WORDS    128
+#define MG_CCM_ID_AES1      0x41455331u
+#define MG_CCM_ID_CCM1      0x43434D31u
+#define MG_CCM_MAX_ENC_LEN  251
+
 /* ---- SocFrames: the SoC's frame path to the board's USB network interface (CDC-NCM), on images built with it.
  * Frames in both directions are words of "2 zero bytes, then the Ethernet frame". The page reads 0
  * on SoCs without it (test MG_X_NET_ID). ------------------------------------------------------------------------ */

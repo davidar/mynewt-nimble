@@ -11,8 +11,10 @@
  *   BLE_IFS, armed late instead of early, because the PDU is only known after the frame's header).
  * - Receive windows (ble_phy_rx_set_start_time + ble_phy_wfr_enable, or the TO_RX transition after a TX) become
  *   the capture block's OPEN/CLOSE stamps on SOF; no SOF by CLOSE raises RX_WFR.
- * - AES-CCM is done here (ccm_hw.c on the fabric AES block, or ble_ccm.c in software with AES=sw): encrypt
- *   in ble_phy_tx before pushing, decrypt + MIC check at RX_END before ble_ll_rx_end.
+ * - AES-CCM is done here: encrypt in ble_phy_tx before pushing, decrypt + MIC check at RX_END before ble_ll_rx_end.
+ *   On an AesCcm image (IO page 7 CAPS reads "CCM1") the whole PDU goes through the gateware engine
+ *   (mg_ccm_pdu in ccm_hw.c: ~26 us per 251-byte direction); else CCM in C on the AES block (ccm_hw.c, ~84 us),
+ *   or in software with AES=sw (ble_ccm.c).
  * - Transmit power: a per-frame digital attenuation, BLE_SET [21:16] in dB, applied by the gateware to BleTx's samples
  *   (gateware FLAG_BLETXPWR; MG_X_SYS_STATUS [0] says the image has it). Full scale at the AD9361's TX gain
  *   is NimBLE's 0 dBm for the LL's level (ble_phy_tx_power_set, the ceiling); the per-connection policy knows what
@@ -144,6 +146,7 @@ static struct {
     uint64_t ctr;
     uint8_t dir;
     struct aes128 aes;
+    uint8_t ccm_eng;                /* IO page 7 has AesCcm's whole-PDU engine (mg_ccm_engine, probed at init) */
     /* per-slot access address state written to the gateware (0x12), to skip redundant writes */
     uint32_t slot_aa[MG_BLE_RF_SLOTS], slot_crc[MG_BLE_RF_SLOTS];
     uint8_t slot_own[MG_BLE_RF_SLOTS];
@@ -385,7 +388,8 @@ static uint8_t txpwr_frame_att(void)
 }
 
 static uint32_t rxbuf[(MG_RXC_BUF_LEN + 3) / 4];   /* word aligned, as ble_phy_rxpdu_copy wants */
-static uint8_t txbuf[2 + BLE_PHY_MAX_PDU_LEN + 4];
+/* word aligned and a whole number of words long: the CCM engine moves the PDU as 32-bit words (mg_ccm_pdu) */
+static uint8_t txbuf[(2 + BLE_PHY_MAX_PDU_LEN + 4 + 3) & ~3u] __attribute__((aligned(4)));
 
 /* ---------------------------------------------------------------------------------------------------------- */
 static void cmd(uint32_t w)
@@ -513,6 +517,9 @@ int ble_phy_init(void)
     hal_timer_set_cb(0, &p.deaf_wfr, deaf_wfr_cb, NULL);
     g_mg_txpwr.hw = (mg_rd(MG_X_SYS_STATUS) & MG_X_SYS_ST_BLE_TXSCALE) != 0;
     g_mg_txpwr.base_att = 0;
+#ifdef MG_AES_HW
+    p.ccm_eng = (uint8_t)mg_ccm_engine();
+#endif
     memset(tpc, 0, sizeof(tpc));
     cmd((uint32_t)MG_OP_BLE_CTL << 24 | 1u);                 /* cancel anything armed */
     cmd((uint32_t)MG_OP_BLE_SLOT << 24 | 7u << 21 | 31u << 16);   /* all slots back to the shared AA/CRC */
@@ -637,10 +644,18 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
     len = pducb(&txbuf[2], pducb_arg, &hdr);
     txbuf[0] = hdr;
     if (p.enc && len) {
-        uint8_t nonce[13];
         uint32_t s0 = stamp_now();
-        ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
-        ble_ccm_encrypt(&p.aes, nonce, hdr & p.hdr_mask, &txbuf[2], len, &txbuf[2 + len]);
+#ifdef MG_AES_HW
+        if (p.ccm_eng) {                    /* whole PDU in the gateware engine: MIC appended, length + 4 */
+            txbuf[1] = (uint8_t)len;
+            mg_ccm_pdu(&p.aes, p.iv, p.ctr, p.dir, p.hdr_mask, txbuf, 0);
+        } else
+#endif
+        {
+            uint8_t nonce[13];
+            ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
+            ble_ccm_encrypt(&p.aes, nonce, hdr & p.hdr_mask, &txbuf[2], len, &txbuf[2 + len]);
+        }
         ccm_time(&g_mg_enc_timing.enc_max, &g_mg_enc_timing.enc_max_len, s0, len);
         len += 4;
     }
@@ -843,8 +858,17 @@ void ble_phy_isr_rx_end(void)
         if (p.enc && len > 4) {
             uint8_t nonce[13];
             uint32_t s0 = stamp_now();
-            ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
-            if (ble_ccm_decrypt(&p.aes, nonce, b[0] & p.hdr_mask, &b[2], len - 4, &b[2 + len - 4])) {
+            int bad;
+#ifdef MG_AES_HW
+            if (p.ccm_eng) {                /* rxbuf in place through the gateware engine */
+                bad = !(mg_ccm_pdu(&p.aes, p.iv, p.ctr, p.dir, p.hdr_mask, b, 1) & MG_CCM_ST_MIC_OK);
+            } else
+#endif
+            {
+                ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
+                bad = ble_ccm_decrypt(&p.aes, nonce, b[0] & p.hdr_mask, &b[2], len - 4, &b[2 + len - 4]) != 0;
+            }
+            if (bad) {
                 p.rxhdr.rxinfo.flags |= BLE_MBUF_HDR_F_MIC_FAILURE;
                 g_mg_phy_stats.rx_mic_err++;
             }

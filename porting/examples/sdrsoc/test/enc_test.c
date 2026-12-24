@@ -8,11 +8,16 @@
  * ends the link with 0x3D unless it is a retransmission); the header mask (SN / NESN / MD not authenticated); empty
  * PDUs neither encrypted nor checked; 27- and 251-byte payloads; encryption off; the T_IFS reply on an encrypted link
  * and a late one (BLE_PHY_ERR_TX_LATE, counted) with the 0xFFF2 timing; vendor command 0xFFF2.
+ * Everything runs twice: on the Aes128 page (CCM in C, ccm_hw.c) and on the AesCcm page (aes_model.c with the CCM
+ * engine on: the driver must take the whole-PDU path, mg_ccm_pdu), plus on both: the Core spec v5.4 Vol 6 Part C
+ * section 1 sample packets LL_DATA1 (sent) / LL_DATA2 (received) byte for byte, the HCI_LE_Encrypt sample
+ * SK = e(LTK, SKD) through ble_hw_encrypt_block, and a PDU after that ECB operation (one key cache for both paths).
  * Build and run: make enc-test OUT=<dir>. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "../../../../nimble/drivers/sdrsoc/src/ble_phy.c"
 #include "aes_model.h"
+#include "controller/ble_hw.h"
 
 /* ---- stubs ---- */
 static uint8_t ll_state = BLE_LL_STATE_STANDBY;
@@ -205,9 +210,43 @@ static int tx_reply(void)
     return ble_phy_tx(pducb, NULL) == 0;
 }
 
-int main(void)
+/* Core spec v5.4 Vol 6 Part C section 1: SK (the CCM section's byte string), IV, LL_DATA1 / LL_DATA2 */
+static const uint8_t LTK_AES[16] = {0x4C, 0x68, 0x38, 0x41, 0x39, 0xF5, 0x74, 0xD8, 0x36, 0xBC, 0xF3, 0x4E, 0x9D, 0xFB, 0x01, 0xBF};
+static const uint8_t SKD_AES[16] = {0x02, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68, 0x79, 0xAC, 0xBD, 0xCE, 0xDF, 0xE0, 0xF1, 0x02, 0x13};
+static const uint8_t DATA1_PT[29] = {0x0e, 0x1b, 0x17, 0x00, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d,
+    0x6e, 0x6f, 0x70, 0x71, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30};
+static const uint8_t DATA1_CT[33] = {0x0e, 0x1f, 0x7a, 0x70, 0xd6, 0x64, 0x15, 0x22, 0x6d, 0xf2, 0x6b, 0x17, 0x83, 0x9a, 0x06,
+    0x04, 0x05, 0x59, 0x6b, 0xd6, 0x56, 0x4f, 0x79, 0x6b, 0x5b, 0x9c, 0xe6, 0xff, 0x32, 0xf7, 0x5a, 0x6d, 0x33};
+static const uint8_t DATA2_PT[29] = {0x06, 0x1b, 0x17, 0x00, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, 0x30, 0x41, 0x42, 0x43,
+    0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51};
+static const uint8_t DATA2_CT[33] = {0x06, 0x1f, 0xf3, 0x88, 0x81, 0xe7, 0xbd, 0x94, 0xc9, 0xc3, 0x69, 0xb9, 0xa6, 0x68, 0x46,
+    0xdd, 0x47, 0x86, 0xaa, 0x8c, 0x39, 0xce, 0x54, 0x0d, 0x0d, 0xae, 0x3a, 0xdc, 0xdf, 0x89, 0xb9, 0x60, 0x88};
+
+static void spec_vectors(void)
+{
+    struct ble_encryption_block ecb;
+    memcpy(ecb.key, LTK_AES, 16);
+    memcpy(ecb.plain_text, SKD_AES, 16);
+    CHECK(ble_hw_encrypt_block(&ecb) == 0 && !memcmp(ecb.cipher_text, SK, 16), "HCI_LE_Encrypt sample: SK = e(LTK, SKD)");
+    /* LL_DATA1: master -> slave, packetCounter 1, directionBit 1 */
+    enc_on(SK, 1, 1);
+    memcpy(tx_pt, DATA1_PT + 2, 27);
+    CHECK(tx(DATA1_PT[0], 27) == 0 && npushed == 33 && !memcmp(pushed, DATA1_CT, 33), "LL_DATA1 encrypted as the spec");
+    /* LL_DATA2: slave -> master, packetCounter 1, directionBit 0, received */
+    enc_on(SK, 1, 0);
+    rx(DATA2_CT, 33);
+    CHECK(rx_end_calls == 1 && !mic_failed() && !memcmp(got, DATA2_PT, 29), "LL_DATA2 decrypted as the spec");
+    /* an ECB operation under another key between two PDUs, then the PDU path again */
+    memcpy(ecb.key, SKD_AES, 16);
+    CHECK(ble_hw_encrypt_block(&ecb) == 0, "ECB under another key");
+    enc_on(SK, 1, 1);
+    CHECK(tx(DATA1_PT[0], 27) == 0 && !memcmp(pushed, DATA1_CT, 33), "LL_DATA1 again after the ECB (key reloaded)");
+}
+
+static void suite(void)
 {
     ble_phy_init();
+    spec_vectors();
     roundtrip(1);
     roundtrip(27);
     roundtrip(183);                             /* a 176-byte application payload + ATT 3 + L2CAP 4 */
@@ -273,7 +312,19 @@ int main(void)
     memcpy(&late, out + 33, 4);
     CHECK(late == 1, "late encrypted reply counted (%u)", late);
     CHECK(mg_phystat_vs_cmd((const uint8_t *)"\x02", 1, out, &nout) == 0x12, "phystat bad parameter");
+}
 
+int main(void)
+{
+    mg_aes_model_ccm(0);                        /* Aes128 page: CCM in C (ccm_hw.c) */
+    suite();
+    CHECK(!p.ccm_eng && mg_aes_model_ccm_runs == 0, "Aes128 page: C path (engine %u, runs %u)", p.ccm_eng, mg_aes_model_ccm_runs);
+    int c0 = checks, f0 = fails;
+    printf("enc_test (Aes128, CCM in C): %d checks, %d failed\n", c0, f0);
+    mg_aes_model_ccm(1);                        /* AesCcm page: the whole-PDU engine (mg_ccm_pdu) */
+    suite();
+    CHECK(p.ccm_eng && mg_aes_model_ccm_runs > 20, "AesCcm page: engine path (engine %u, runs %u)", p.ccm_eng, mg_aes_model_ccm_runs);
+    printf("enc_test (AesCcm, CCM engine): %d checks, %d failed\n", checks - c0, fails - f0);
     printf("enc_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

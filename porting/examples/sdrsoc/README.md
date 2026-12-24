@@ -35,7 +35,7 @@ tests check this header against the gateware's register table, so change the two
 | receive capture | 0x4000-0x4400 | one channel's next frame, optionally only if its start falls in a stamp window; bytes, CRC flag, RSSI, start and end stamps |
 | transmit results | 0x5000-0x5004 | the timed transmitter's outcome per frame (sent, late, preempted, ...) |
 | RNG | 0x6000 | random bytes |
-| AES-128 | 0x7000-0x703C | one-block AES-128 encryption: 15 clocks per key expansion, 53 per block |
+| AES-128 | 0x7000-0x703C | one-block AES-128 encryption: 15 clocks per key expansion, 53 per block; on images with the AesCcm block also a whole-PDU CCM engine (0x7040-0x75FC) |
 | network frames | 0x8000-0x8024 | optional: Ethernet frames to and from the board's USB network interface |
 
 Interrupts on the external line, bit by bit:
@@ -245,6 +245,7 @@ peripheral's T_IFS path is measured on the core instead (Verilator against a scr
 | interrupt entry to the first register access | 60 clocks at 120 MHz | Verilator, the SoC with a trivial handler |
 | end of a SCAN_REQ to the SCAN_RSP's transmit command | 25.6 us (3,075 clocks) of the 150 us T_IFS; 30.6 us (3,673 clocks) with the peripheral role, privacy and the RSSI telemetry | Verilator, the SoC running this firmware |
 | end of the central's frame to the peripheral's reply transmit command (unencrypted, empty replies) | 32.4 / 34.2 / 36.6 us min / mean / max over 29 connection events | Verilator, the SoC running this firmware against a scripted central |
+| the same on an AesCcm image: the whole PDU through the gateware engine (`mg_ccm_pdu`) | 6.7 / 22.7 / 29.2 us encrypt, 6.6 / 22.5 / 29.1 us decrypt + MIC | Verilator, VexRiscv with the AesCcm block running `ccm_hw.c` |
 | CCM (encrypt, or decrypt + MIC check) of a 27 / 183 / 251-byte payload on the AES block | 19.4 / 64.5 / 84.3 us (first call 27.7 us at 27 bytes) | Verilator, VexRiscv with the AES block running `ccm_hw.c` |
 | the same, instruction-set simulation | about 16 / 51 / 68 us | `test/bench_ccm.py` (assumed cache and IO costs: about 20 % low against the core) |
 | CCM of a 27-byte PDU in software | about 93 us | the same simulator, software AES with caches |
@@ -288,6 +289,14 @@ it). So:
   `BLE_PHY_ERR_TX_LATE`, and the LL ends the connection event. The PDU goes out at the next event; no counter moves,
   the received frame is acknowledged then. Throughput, not correctness.
 
+On an image whose IO page 7 is AesCcm (page 7 CAPS reads "CCM1"; registers `MG_CCM_*` in
+`include/sdrsoc/regs.h`) the driver hands the whole PDU to the gateware CCM engine instead: `ble_phy_init` probes
+`mg_ccm_engine()` once, then `ble_phy_tx` and `ble_phy_isr_rx_end` call `mg_ccm_pdu()` (`ccm_hw.c`: key, counter,
+IV, header mask to registers, PDU words in, START, poll, words back; the length octet moves by 4 in the engine).
+29.2 / 29.1 us per 251-byte direction on the core, so 251 + 251 bytes fit at T_IFS (about 90 of 144.5 us). The ECB
+registers are the same, and both paths share `ccm_hw.c`'s key cache, so LE Encrypt and resolving-list lookups between
+PDUs reload the session key instead of leaving another key in place. Older images fall back to the C CCM above.
+
 Vendor command 0xFFF2 (`include/ble/mg_phystat.h`; no parameters = read, `0x01` = read and clear) reports the PHY
 counters and the timing as measured on the core in sample stamps (60 per us): replies armed at T_IFS (all and
 encrypted), encrypted replies refused as late, the least time left before T when BLE_AT went out, the most time from
@@ -299,7 +308,9 @@ per_txwin, per_ifs, cen_ev, cen_late, per_err_n; i32 per_err_sum; u16 per_win_ma
 role"; anchor errors in stamps). The Command Complete is then 101 bytes, so `BLE_TRANSPORT_EVT_SIZE` is 104
 (`hci_mbox.c` checks the size at build time).
 
-`make enc-test` is a unit test of the driver's part (the LL stubbed, the AES block modelled): frames against an
+`make enc-test` is a unit test of the driver's part (the LL stubbed, the AES block modelled; everything twice: on the
+Aes128 page and on the AesCcm page, `arch/native/aes_model.c` with the engine modelled, which must take the engine
+path; plus the Core spec sample LL_DATA1 / LL_DATA2 and the HCI_LE_Encrypt SK on both): frames against an
 independent CCM, loopback, MIC failures (payload, MIC, LLID, counter, direction, key), the header mask, empty PDUs,
 27 / 183 / 251-byte payloads (the last one through the 9-bit count), encryption off, an encrypted T_IFS reply and a
 late one, 0xFFF2.
@@ -326,7 +337,8 @@ make smoke          # HCI bring-up, LE Encrypt against the cryptography package,
                     # transmit power (vendor commands, BLE_SET attenuation), also against an image without the scale,
                     # and LL privacy against injected advertising PDUs
 make txpwr-test     # the per-connection transmit power policy, the driver with the LL stubbed
-make enc-test       # the driver's link-layer encryption, the LL stubbed
+make enc-test       # the driver's link-layer encryption, the LL stubbed (Aes128 and AesCcm pages)
+MG_SIM_AESCCM=1 make smoke   # the same smoke test with page 7 modelled as AesCcm (CAPS "CCM1", the CCM engine)
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
 make rpa-bench      # the resolving list on the RV32 simulator: checks and cycles per frame (after make rv32)
 make air-test       # two native builds on a simulated air: Bumble central and peripheral, GATT, pairing, privacy

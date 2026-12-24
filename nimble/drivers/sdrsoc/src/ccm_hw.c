@@ -215,4 +215,40 @@ int ble_ccm_decrypt(const struct aes128 *aes, const uint8_t n[13], uint8_t aad, 
     mg_irq_restore(s);
     return (x[0] ^ s0[0]) == ld32(mic) ? 0 : -1;
 }
+/* ---- AesCcm's whole-PDU engine (MG_CCM_*, sdrsoc/regs.h) ----------------------------------------------------------
+ * The same block as above when CAPS reads "CCM1": key (hw_key, shared with the ECB path), counter, IV and header mask
+ * go to registers, the PDU words into BUF, one START, poll BUSY, words back. Measured on VexRiscv in a Verilator
+ * simulation of the SoC (the same sequence): 251 bytes ~25.8 us per direction, 27 bytes ~5.1 us. */
+int mg_ccm_engine(void)
+{
+    return mg_rd(MG_AES_ID) == MG_CCM_ID_AES1 && mg_rd(MG_CCM_CAPS) == MG_CCM_ID_CCM1;
+}
+
+uint32_t mg_ccm_pdu(const struct aes128 *aes, const uint8_t iv[8], uint64_t counter, int dir, uint8_t hdr_mask,
+                    uint8_t *pdu, int decrypt)
+{
+    uint32_t *w = (uint32_t *)pdu;
+    unsigned len = pdu[1];
+    unsigned nin = (len + 2 + 3) >> 2, nout = ((decrypt ? len - 4 : len + 4) + 2 + 3) >> 2;
+    uint32_t st, s = mg_irq_save();
+    hw_key(aes->rk);
+    mg_wr(MG_CCM_CNT0, (uint32_t)counter);
+    mg_wr(MG_CCM_CNT1, ((uint32_t)(counter >> 32) & 0x7F) | (dir ? 0x80u : 0));
+    mg_wr(MG_CCM_IV0, ld32(iv));
+    mg_wr(MG_CCM_IV1, ld32(iv + 4));
+    mg_wr(MG_CCM_HMASK, hdr_mask);
+    for (unsigned i = 0; i < nin; i++) {
+        mg_wr(MG_CCM_BUF + 4 * i, w[i]);
+    }
+    mg_wr(MG_CCM_CTRL, MG_CCM_CTRL_START | MG_CCM_CTRL_LENUPD | (decrypt ? MG_CCM_CTRL_DECRYPT : 0));
+    while ((st = mg_rd(MG_CCM_STATUS)) & MG_CCM_ST_BUSY) {
+    }
+    if (!(st & MG_CCM_ST_LEN_ERR)) {
+        for (unsigned i = 0; i < nout; i++) {
+            w[i] = mg_rd(MG_CCM_BUF + 4 * i);
+        }
+    }
+    mg_irq_restore(s);
+    return st;
+}
 #endif /* MG_AES_HW */
