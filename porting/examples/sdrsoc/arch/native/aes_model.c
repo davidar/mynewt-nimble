@@ -6,7 +6,10 @@
  * description (RFC 3610 M = 4, L = 2, BLE nonce), not from the gateware or from ccm_hw.c.
  * Behaviour as in the gateware except time: requests complete at once (Aes128 takes 15 clocks for INIT and 53 for
  * NEXT; AesCcm 51 per block and n (2L + 3) + 3L + 22 clocks per CCM run, L = 51, which CCM_STATUS [31:16] reports
- * as the gateware does), so READY / VALID are never seen low and BUSY never high by a later read. */
+ * as the gateware does), so READY / VALID are never seen low and BUSY never high by a later read. In air mode
+ * with MG_SIM_COST (sim.c) each NEXT and each CCM run advance the simulated clock by what the core's whole call
+ * takes (mg_sim_cost_*: register traffic and the copies included, the measured figures in sim.c), so the driver's
+ * own timing counters read plausible values; the registers still answer at once. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +17,8 @@
 #include "sdrsoc/arch.h"
 #include "aes_model.h"
 
+uint64_t mg_sim_cost_aes_next_ns, mg_sim_cost_ccm_base_ns, mg_sim_cost_ccm_byte_ns;
+__attribute__((weak)) void mg_sim_spend_ns(uint64_t ns) { (void)ns; }
 static uint32_t key[4], blk[4], res[4];
 static int valid;
 static struct aes128 ks;
@@ -106,6 +111,7 @@ static void ccm_run(uint32_t ctrl)
     b[0] = 1; memcpy(b + 1, n, 13); b[14] = 0; b[15] = 0;
     aes128_sw_encrypt(&a, b, s);
     unsigned nb = (plen + 15) / 16;
+    mg_sim_spend_ns(mg_sim_cost_ccm_base_ns + plen * mg_sim_cost_ccm_byte_ns);
     uint32_t clocks = nb * (2 * 51 + 3) + 3 * 51 + 22 - (dec ? 6 : 0);
     ccm_status = MG_CCM_ST_DONE | clocks << 16;
     if (dec) {
@@ -159,6 +165,7 @@ void mg_aes_wr(uint32_t off, uint32_t v)
             }
             wbytes(blk, b);
             aes128_sw_encrypt(&ks, b, o);
+            mg_sim_spend_ns(mg_sim_cost_aes_next_ns);
             for (int i = 0; i < 4; i++) {
                 res[i] = o[4 * i] | o[4 * i + 1] << 8 | o[4 * i + 2] << 16 | (uint32_t)o[4 * i + 3] << 24;
             }

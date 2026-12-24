@@ -9,8 +9,9 @@
  * Air mode (MG_AIR_FD = a connected stream socket, test/airsim.py at the other end): time is virtual and shared by
  * every controller on the air. The process runs until it would wait (mg_wfi), then reports IDLE with its next
  * deadline and blocks; the coordinator advances the common clock to the earliest deadline of all (paced to wall
- * time) and wakes everyone. CPU work takes no virtual time, so T_IFS replies always make it: the timing of the
- * real path is measured on the SoC (Verilator, 0xFFF2), not here. HCI moves over the same socket. Every BLE_AT
+ * time) and wakes everyone. CPU work takes no virtual time unless the cost model below is on; then T_IFS replies
+ * can be late here as they can on the core, but the authority for the real path's timing stays the SoC
+ * (Verilator benches, 0xFFF2 on the board). HCI moves over the same socket. Every BLE_AT
  * that is accepted is announced as a frame (air start, RF channel, access address, CRC init, bytes); a receiver
  * captures it as the gateware would: armed on that RF channel with that access address, SOF inside the window
  * (or after the arm when free running), delivered at EOF with SOF / EOF stamps on the latencies the driver assumes
@@ -18,7 +19,22 @@
  * noise; a CRC init that differs gives a frame with a bad CRC. Messages: u8 type, u32 length LE, payload:
  *   to the coordinator   'I' u64 deadline (samples)   'T' frame (below)   'X' u64 air start (cancelled)   'H' bytes
  *   from it              'R' u64 now (samples)        'A' frame           'X' u64 air start               'H' bytes
- *   frame = u64 air start (samples), u8 RF channel, u32 AA, u32 CRC init, then header, length, payload */
+ *   frame = u64 air start (samples), u8 RF channel, u32 AA, u32 CRC init, then header, length, payload
+ *
+ * CPU-time cost model (air mode only; MG_SIM_COST=1 turns it on with the defaults below, each one can be set on its
+ * own in ns): the process's clock moves ahead by what the core would spend, at the points where the core spends it,
+ * so the driver's own counters (0xFFF2 enc_max, dec_max, ifs_max_used_enc, ifs_min_lead_enc, ifs_late_enc) read
+ * what the arithmetic of the measured figures gives, and a reply that the core could not arm in time is late here
+ * too. It is a model of three measured numbers, not of the code that runs:
+ *   MG_SIM_COST_RX_NS     each received frame, at the RX_END interrupt: interrupt entry, the capture read, the LL's
+ *                         receive processing and the next frame's push; default 34200 (end of the central's frame
+ *                         to the peripheral's empty reply armed, 34.2 us mean, Verilator, README "Timing budget")
+ *   MG_SIM_COST_CCM_NS    "base,per_byte": one whole-PDU CCM call on the AesCcm engine (mg_ccm_pdu, copies
+ *                         included); default "4000,100" (27 / 183 / 251 bytes = 6.7 / 22.3 / 29.1 us; measured
+ *                         6.7 / 22.7 / 29.2 on the core)
+ *   MG_SIM_COST_AES_NS    one AES block (Aes128 NEXT) as the C CCM path uses it, 2 n + 3 blocks for an n-block
+ *                         payload; default 2410 (27 / 183 / 251 bytes = 16.9 / 65.1 / 84.4 us; measured 19.4 / 64.5 /
+ *                         84.3), also what LE Encrypt and RPA resolution pay per block */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -78,7 +94,9 @@ static uint8_t pushbuf[MG_RXC_BUF_LEN];
 static unsigned set_slot, set_own;
 static uint64_t rxc_arm_s;
 static uint8_t hci_out[4096]; static unsigned hci_out_n;
-static uint32_t air_stats[6];        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
+static uint32_t air_stats[6];
+static uint64_t cost_rx_ns;          /* the cost model (above); the CCM / AES figures live in aes_model.c */
+static int rx_cost_due;              /* a captured frame's RX_END cost not yet paid */        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
 
 #ifndef Z_MAX_FDS
 #define Z_MAX_FDS 0
@@ -95,6 +113,38 @@ static uint64_t vsamp;               /* air mode: the common virtual clock, samp
 static uint64_t samples(void) { return air_fd >= 0 ? vsamp : (ns_now() - t0) * 60 / 1000; }
 static uint32_t us_now(void) { return (uint32_t)(samples() / 60); }
 static uint32_t stamp_of_samples(uint64_t s) { return (uint32_t)s & 0xFFFFFF; }
+
+/* the cost model: the core is busy for ns; only the air-mode clock moves (wall-clock mode ignores it) */
+static uint64_t cost_rem_ps;
+void mg_sim_spend_ns(uint64_t ns)
+{
+    if (air_fd >= 0 && ns) {
+        uint64_t ps = ns * 60 + cost_rem_ps;  /* samples x 1000 */
+        vsamp += ps / 1000;
+        cost_rem_ps = ps % 1000;
+    }
+}
+
+static uint64_t env_ns(const char *name, uint64_t def)
+{
+    const char *e = getenv(name);
+    return e ? strtoull(e, NULL, 0) : def;
+}
+
+static void cost_init(void)
+{
+    int on = getenv("MG_SIM_COST") && atoi(getenv("MG_SIM_COST"));
+    const char *c = getenv("MG_SIM_COST_CCM_NS");
+    cost_rx_ns = env_ns("MG_SIM_COST_RX_NS", on ? 34200 : 0);
+    mg_sim_cost_aes_next_ns = env_ns("MG_SIM_COST_AES_NS", on ? 2410 : 0);
+    mg_sim_cost_ccm_base_ns = on ? 4000 : 0;
+    mg_sim_cost_ccm_byte_ns = on ? 100 : 0;
+    if (c) {
+        char *end;
+        mg_sim_cost_ccm_base_ns = strtoull(c, &end, 0);
+        mg_sim_cost_ccm_byte_ns = *end == ',' ? strtoull(end + 1, NULL, 0) : 0;
+    }
+}
 
 static void txr_push(uint32_t T, uint32_t st)
 {
@@ -238,6 +288,7 @@ static void air_rx(void)
             rxc_crc_ok = f->crc == slot_crc[f->rf];
             rxc_state = 3;
             irq_latch |= MG_IRQ_RX_HDR | MG_IRQ_RX_END;
+            rx_cost_due = 1;
             air_stats[1]++;
             if (trace) {
                 fprintf(stderr, "[%10u us] rx air rf %u: %u bytes%s\n", us_now(), f->rf, f->n, rxc_crc_ok ? "" : " (bad CRC)");
@@ -431,6 +482,10 @@ static void run_isrs(void)
             any = 1;
         }
         if (pending() & irq_en) {
+            if (rx_cost_due && (irq_latch & irq_en & MG_IRQ_RX_END)) {
+                rx_cost_due = 0;
+                mg_sim_spend_ns(cost_rx_ns);  /* before the handler: it reads the clock */
+            }
             mg_ext_isr();
             any = 1;
         }
@@ -642,6 +697,7 @@ void mg_arch_init(void)
         air_fd = atoi(getenv("MG_AIR_FD"));
         for (unsigned j = 0; j < MG_BLE_RF_SLOTS; j++) { slot_aa[j] = 0x8E89BED6u; slot_crc[j] = 0x555555u; }
     }
+    cost_init();
     if (getenv("MG_SEED")) {
         srand((unsigned)atoi(getenv("MG_SEED")));
     }
