@@ -61,6 +61,8 @@ def ieee_fcs(b):
 
 CMD_RESET, CMD_GET, CMD_SET = 1, 2, 3
 P_STATUS, P_PROTO, P_PHY_EN, P_CHAN, P_PANID, P_RAW_EN, P_STREAM_RAW = 0, 1, 0x20, 0x21, 0x36, 0x37, 0x71
+P_MAC_KEY, P_MAC_FCNT, P_ENH_PROBING = 0x800, 0x801, 0x803
+P_EXT_ADDR, P_SADDR = 0x34, 0x35
 
 # ---- IO model ----------------------------------------------------------------------------------------------------
 class Dev:
@@ -81,7 +83,8 @@ class Dev:
         if off == 0x3004: return 64
         if off == 0x6000: return 0x80000000 | random.getrandbits(8)
         if off == 0x9000: return 0x6D674F54
-        if off == 0x9004: return CAPS
+        if off == 0x9004: return CAPS | (0x80 if self.zthread else 0)
+        if off == 0x9068: return 0x80000000 | ((self.us(st) + 0xFFF00000) * 60 & 0xFFFFFF)
         if off == 0x9008: return self.ctrl
         if off == 0x9014: return (0x80000000 if self.ring else 0) | len(self.ring) << 16
         if off == 0x9018: return self.ring[0][1] if self.ring else 0
@@ -136,8 +139,12 @@ def path(s, dev, what, irq):
     out = bytes(dev.smbx_tx); dev.smbx_tx.clear()
     return [f for f in unhdlc(out)]
 
-def main(elf):
+def main(elf, zthread=False):
+    """zthread: page 9 shows the Thread block (CAPS [7]): the radio then secures frames itself (CCM* in the platform
+    layer, OT_RADIO_CAPS_TRANSMIT_SEC) and holds 2015 frames with AR for their Enhanced ACK's event."""
+    rows.clear()
     dev = Dev()
+    dev.zthread = zthread
     s = Sim(elf, mmio=dev)
     st = call(s, dev, "bench_init")
     assert st["ret"] == 1, "otrcp_init refused the modelled page"
@@ -172,6 +179,55 @@ def main(elf):
         fr = path(s, dev, "  TX result (acked) -> LAST_STATUS", IRQ_EV)
         assert fr and fr[0][2] == P_STATUS and not dev.own, fr
         rows[-2] = rows[-2] + (len(dev.cmds),)
+    # MAC keys + a secured data frame (key id mode 1, level 5): CCM* in SubMac (software security) or, with the Thread
+    # block, in the platform layer; the deepest OpenThread path
+    keys = b"".join(struct.pack("<H", 16) + bytes([k]) * 16 for k in (1, 2, 3))
+    req(9, CMD_SET, P_EXT_ADDR, bytes(range(1, 9)), what="SET MAC_15_4_LADDR")
+    req(10, CMD_SET, P_MAC_KEY, bytes([1 << 3, 1]) + keys, what="SET RCP_MAC_KEY")
+    req(11, CMD_SET, P_MAC_FCNT, struct.pack("<I", 100), what="SET RCP_MAC_FRAME_COUNTER")
+    secured = []
+    for n, tid in ((40, 12), (127, 13)):
+        mhr = struct.pack("<HBHHH", 0x9849, 20 + tid, 0x1234, 0x5400, 0x5401) + bytes([0x0D]) + bytes(4) + b"\x01"
+        mpdu = mhr + bytes(n - 2 - len(mhr))
+        psdu = mpdu + ieee_fcs(mpdu)
+        pl = struct.pack("<H", len(psdu)) + psdu + bytes([13, 4, 3, 1, 0, 0, 0]) + bytes(8) + bytes([13, 0x7F])
+        dev.cmds.clear()
+        r = req(tid, CMD_SET, P_STREAM_RAW, pl, what="secured TX request %d B -> GO" % n)
+        go = [w for w in dev.cmds if w >> 24 == 0x21]
+        assert go and dev.own and not r, ("refused?", [hex(w) for w in dev.cmds[-4:]], r)
+        sent = b"".join(bytes([w & 0xFF]) if w >> 24 == 0x20 else struct.pack("<I", w)[:3]
+                        for w in dev.cmds if w >> 24 in (0x20, 0x23))                   # PUSH, PUSH3
+        k = sent.index(mhr[:len(mhr) - 6])
+        air = sent[k:k + len(mpdu)]
+        fc = air[len(mhr) - 5:len(mhr) - 1]
+        assert air[len(mhr) - 1] == 1, air.hex()                             # key index 1
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+        except ImportError:
+            AESCCM = None
+        if AESCCM:                                                           # CCM*, level 5: MIC-32 + encryption
+            nonce = bytes(range(1, 9)) + fc[::-1] + bytes([5])
+            plain = AESCCM(bytes([2]) * 16, tag_length=4).decrypt(nonce, air[len(mhr):], air[:len(mhr)])
+            assert plain == mpdu[len(mhr):-4], "MIC or ciphertext wrong"
+        else:
+            assert mpdu[len(mhr):] not in sent, "not secured"
+        secured.append(int.from_bytes(fc, "little"))
+        dev.ev.append(60 << 26 | 2 << 24 | 3 << 16 | (20 + tid) << 8)        # sent (ST_SENT 3)
+        fr = path(s, dev, "  TX result (sent) -> LAST_STATUS", IRQ_EV)
+        assert fr and fr[0][2] == P_STATUS and fr[0][3] == 0, fr
+    # the frame counter: SubMac's own from 100; the radio's (Thread block) skips FC_GAP 64 ahead of the gateware's
+    assert secured == ([164, 229] if zthread else [100, 101]), secured
+    if zthread:
+        # a 2015 frame with AR to us: held for its Enhanced ACK's event (source 47), then forwarded with its facts
+        req(14, CMD_SET, P_SADDR, struct.pack("<H", 0x4321), what="SET MAC_15_4_SADDR")
+        mpdu = struct.pack("<HBHHH", 0xA861, 77, 0x1234, 0x4321, 0x5400) + bytes(20)
+        psdu = mpdu + ieee_fcs(mpdu)
+        dev.ring.append((psdu, len(psdu) | 0x80 | 40 << 8 | 1 << 16 | 2 << 20 | 17 << 24, dev.base))
+        fr = path(s, dev, "received 2015 frame with AR (held)", IRQ_RX)
+        assert not fr, fr
+        dev.ev += [47 << 26 | 3 << 24 | 0x123456, 47 << 26 | 2 << 24 | 2 << 20 | 1 << 16 | 77 << 8 | 1 << 5 | 2]
+        fr = path(s, dev, "  its Enhanced ACK event -> STREAM_RAW", IRQ_EV)
+        assert fr and fr[0][1:3] == bytes([6, P_STREAM_RAW]) and psdu in fr[0], fr
     # an alarm: OpenThread's millisecond timer as a hal_timer entry, fired in the timer ISR
     dev.base = max(dev.base, dev.cmp + 1)
     isr = call(s, dev, "bench_timer_isr")
@@ -189,3 +245,5 @@ def main(elf):
 
 if __name__ == "__main__":
     main(sys.argv[1])
+    print("\n-- with the Thread block (CAPS [7]): security in the radio, Enhanced-ACK hold --")
+    main(sys.argv[1], zthread=True)

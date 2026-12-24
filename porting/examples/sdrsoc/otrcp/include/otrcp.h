@@ -36,8 +36,14 @@ struct otrcp_stats {
     uint32_t rx_frames, rx_bad_crc, rx_forwarded, rx_filtered, rx_acks, rx_echo, rx_away;
     uint32_t tx, tx_acked, tx_sent, tx_noack, tx_caf, tx_guard, tx_lost, tx_refused, tx_stray, tx_claim_retry,
         tx_away, tx_window, tx_lapse;
-    uint32_t ev_words, ev_other;
+    uint32_t ev_words, ev_other, ev_zthread;
     uint32_t energy_scans;
+    /* transmit power (on images with the 802.15.4 transmit scale) */
+    uint32_t tx_att_penalty, ztx_tables;
+    uint8_t tx_att_last;              /* dB below full scale of the last transmission */
+    /* the Thread block (CAPS ZTHREAD) */
+    uint32_t zt_tx, zt_late, zt_no_samples, tx_secured, tx_sec_refused, tx_csl_ie;
+    uint32_t enh_sent, enh_refused, enh_unmatched, enh_hold_full;
     uint8_t cca_code;                 /* the last cfg 25 written, and the dBm it stands for (calibration applied) */
     int8_t cca_dbm;
     uint16_t sof_latency;             /* samples, SOF stamp after the end of the SFD, as chosen from X_OTR_FLAGS2 */
