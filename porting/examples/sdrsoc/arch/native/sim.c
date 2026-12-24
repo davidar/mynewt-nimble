@@ -94,9 +94,9 @@ static uint8_t pushbuf[MG_RXC_BUF_LEN];
 static unsigned set_slot, set_own;
 static uint64_t rxc_arm_s;
 static uint8_t hci_out[4096]; static unsigned hci_out_n;
-static uint32_t air_stats[6];
+static uint32_t air_stats[6];        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
 static uint64_t cost_rx_ns;          /* the cost model (above); the CCM / AES figures live in aes_model.c */
-static int rx_cost_due;              /* a captured frame's RX_END cost not yet paid */        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
+static int rx_cost_due;              /* a captured frame's RX_END cost not yet paid */
 
 #ifndef Z_MAX_FDS
 #define Z_MAX_FDS 0
