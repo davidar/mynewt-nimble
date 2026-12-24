@@ -6,8 +6,10 @@ Each process runs until it would wait, then reports IDLE with its next deadline.
 coordinator delivers queued HCI packets, or advances the common clock to the earliest deadline (never ahead of wall
 time since the start, so Bumble hosts see real time), and wakes every process. A frame one process arms (BLE_AT) is
 announced at once, before its air time, to all the others; their simulated capture blocks decide whether to take it.
-CPU work takes no virtual time: this checks the link layer and the driver's logic and arithmetic, not the T_IFS
-budget (that is measured on the SoC: Verilator benches and 0xFFF2 on the board).
+CPU work takes no virtual time unless a process runs with the cost model (MG_SIM_COST, arch/native/sim.c), which
+moves that process's clock on by the core's measured time for the receive path and the CCM; either way this checks
+the link layer and the driver's logic and arithmetic, and the T_IFS budget only as far as the model's three
+figures go (the authority is the SoC: Verilator benches and 0xFFF2 on the board).
 
     air = Air(exe); a = air.add("central"); b = air.add("peripheral")
     await air.start()          # inside a running asyncio loop
@@ -74,6 +76,8 @@ class Air:
         self._task = None
         self.host_errors = []
         self.stalls = 0
+        self.tamper = None              # f(sender name, frame message) -> the message the others hear (tests:
+                                        # flip a payload byte; the CRC check here is the CRC init only)
 
     def add(self, name, env=None):
         tp = os.path.join(self.trace_dir, f"{name}.trace") if self.trace_dir else None
@@ -127,6 +131,8 @@ class Air:
                     start, rf, aa = struct.unpack_from("<QBI", m)
                     self.frames.append((start, n.name, rf, aa, m[17:]))
                     n.frames_sent += 1
+                    if self.tamper:
+                        m = self.tamper(n.name, m)
                     for o in self.nodes:
                         if o is not n:
                             o.send(ord("A"), m)

@@ -10,4 +10,8 @@ void mg_aes_wr(uint32_t off, uint32_t v);
 void mg_aes_model_ccm(int on);
 /* operations the CCM engine model has run (tests check the path taken) */
 extern unsigned mg_aes_model_ccm_runs;
+/* the CPU-time cost model (arch/native/sim.c, MG_SIM_COST): virtual time each operation takes on the core.
+ * mg_sim_spend_ns advances the air-mode clock; a build without sim.c (enc_test) links a no-op. */
+void mg_sim_spend_ns(uint64_t ns);
+extern uint64_t mg_sim_cost_aes_next_ns, mg_sim_cost_ccm_base_ns, mg_sim_cost_ccm_byte_ns;
 #endif
