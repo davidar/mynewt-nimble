@@ -239,6 +239,21 @@ CONNECT_IND's InitA resolved through each side's resolving list), encrypted with
 timeout when the central stops. CPU time costs no virtual time there, so T_IFS is not measured by it: the
 peripheral's T_IFS path is measured on the core instead (Verilator against a scripted central, table below).
 
+`make enc-air` (`test/enc_air.py`, part of `make air-test`, run once with page 7 modelled as AesCcm and once as
+Aes128) covers the encryption procedures the pairing test does not: encryption started from the central's host with
+a fixed LTK and its EDIV / Rand (no pairing; the peripheral's host answers the LTK request), the first encrypted
+frames on air checked against a session key computed independently from the LTK and LL_ENC_REQ / RSP, 251-byte
+encrypted PDUs both ways, a key refresh (LL_PAUSE_ENC, a second LTK, Encryption Key Refresh Complete on both hosts,
+the new session key on air), a MIC failure (one frame corrupted on air: the receiver ends the link with 0x3D at once,
+the other side times out), and long encrypted frames answered with long ones at T_IFS. It runs with the simulator's
+CPU-time cost model on (`MG_SIM_COST=1`, `arch/native/sim.c`): the process's clock moves on by the core's measured
+time for the receive path (34.2 us), each AesCcm call (4 us + 0.1 us per byte) and each AES block of the C path
+(2.41 us), so 0xFFF2's `enc_max`, `dec_max`, `ifs_max_used_enc`, `ifs_min_lead_enc` and `ifs_late_enc` read what
+that arithmetic gives and a reply the core could not arm in time is refused as late here too. The model is three
+measured numbers, not the code's own timing: the Verilator benches and 0xFFF2 on the board stay the authority.
+Results (cost model on): AesCcm, 247 + 247 bytes at T_IFS: 91.6 us used, 52.9 us left; C path, 144 + 144 bytes:
+135.4 us used, 9 us left; C path, 247 + 247 bytes: late (see "Encryption").
+
 ## Timing budget
 
 | measurement | value | how it was measured |
@@ -286,9 +301,14 @@ peripheral's connection reply 34.2 us mean on the same bench, see "Timing budget
 it). So:
 
 - received frame long, reply empty or short (the usual case, including a 176-byte notification): fits;
-- both long (more than about 160 bytes each, with data length extension): the reply is late, `ble_phy_tx` returns
-  `BLE_PHY_ERR_TX_LATE`, and the LL ends the connection event. The PDU goes out at the next event; no counter moves,
-  the received frame is acknowledged then. Throughput, not correctness.
+- both long (more than about 144 bytes each, with data length extension): the reply is late, `ble_phy_tx` returns
+  `BLE_PHY_ERR_TX_LATE`, and the LL ends the connection event. No counter moves, but the next event is the same
+  exchange again: the peer resends its unacknowledged long PDU, and the reply is the same queued long PDU, late
+  again. With both sides streaming long PDUs the peer hears nothing and drops the link by supervision timeout
+  (`make enc-air` with the C path reproduces it: 24 late replies, then 0x08 on the central). Not throughput, a lost
+  link: on an image without the AesCcm engine the data length must stay at or below about 144 bytes both ways (or
+  48 one way against 247 the other) while both directions can be busy, or a late reply must fall back to an empty
+  PDU that acknowledges the peer's (not done).
 
 On an image whose IO page 7 is AesCcm (page 7 CAPS reads "CCM1"; registers `MG_CCM_*` in
 `include/sdrsoc/regs.h`) the driver hands the whole PDU to the gateware CCM engine instead: `ble_phy_init` probes
@@ -340,6 +360,9 @@ make smoke          # HCI bring-up, LE Encrypt against the cryptography package,
                     # and LL privacy against injected advertising PDUs
 make txpwr-test     # the per-connection transmit power policy, the driver with the LL stubbed
 make enc-test       # the driver's link-layer encryption, the LL stubbed (Aes128 and AesCcm pages)
+make air-test       # two builds on a simulated air: connections (conn_air.py), encryption procedures and T_IFS
+                    # under the CPU-time cost model (enc_air.py, AesCcm and C path), the radio-away notice
+make enc-air        # enc_air.py alone
 MG_SIM_AESCCM=1 make smoke   # the same smoke test with page 7 modelled as AesCcm (CAPS "CCM1", the CCM engine)
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
 make rpa-bench      # the resolving list on the RV32 simulator: checks and cycles per frame (after make rv32)
