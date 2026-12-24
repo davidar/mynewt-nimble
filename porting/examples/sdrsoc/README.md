@@ -17,7 +17,8 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 | `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer (0xFFF5 is in `src/lonotice.c`, see "Radio-away notice") |
 | `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
-No NimBLE file outside these directories is modified. The port was written against commit
+Outside these directories the port changes one thing in NimBLE itself: the opt-in `BLE_LL_EXT_SCHED_BLOCK` hook in
+the scheduler (`nimble/controller`, its own commit), which the radio-away notice uses. The port was written against commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa` (NimBLE 1.11.0-rc1, Core 5.4).
 
 ## The hardware contract
