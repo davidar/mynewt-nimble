@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+#
+# Part of the NimBLE port to the SDR soft core (sdrsoc); MIT licensed (see porting/examples/sdrsoc/README.md).
+#
+# The mailbox transport has no settings of its own. Its transmit queue is sized from the common transport
+# settings: BLE_TRANSPORT_ACL_FROM_LL_COUNT + BLE_TRANSPORT_EVT_COUNT + BLE_TRANSPORT_EVT_DISCARDABLE_COUNT.
+
+syscfg.defs:

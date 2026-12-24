@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: MIT
+# Standalone build of the NimBLE controller for the SDR's soft RISC-V core (no newt). See README.md.
+#   make native   host build with the simulated SoC (arch/native), to run the controller against an HCI host
+#   make rv32     bare-metal RV32IMC image for the SoC (arch/rv32), sizes printed
+#   make test     CCM cross-check against the `cryptography` package, software and AES-block (modelled) paths
+#   make smoke    HCI smoke test of the native build (needs `make native` and the `cryptography` package)
+# Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
+#   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
+#                vendor command 0xFFF0, hci_mbox.c)
+# NIMBLE is the root of this mynewt-nimble tree. Build products go to OUT; delete it by hand to start over.
+# EX = this example's directory, from the Makefile's own path, so `make -f <path>/Makefile` works from anywhere.
+EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+NIMBLE        ?= $(abspath $(EX)/../../..)
+OUT           ?= $(EX)/build$(if $(filter sw,$(AES)),-sw,)
+PYTHON        ?= python3
+# AES=hw: AES-128 primitive on the fabric's block (ccm_hw.c, MG_AES_* registers; the native build models the
+# registers with the software AES in arch/native/aes_model.c). AES=sw: table-driven software AES (aes128.c,
+# ble_ccm.c), for a SoC without the block.
+AES           ?= hw
+# __FILE__ in assert messages is recorded relative to NIMBLE, so the image does not depend on where the tree lives.
+PREFIX_MAP    ?= -fmacro-prefix-map=$(NIMBLE)/=
+
+DRV := $(NIMBLE)/nimble/drivers/sdrsoc
+NPL := $(NIMBLE)/porting/npl/bare
+TRN := $(NIMBLE)/nimble/transport/sdrsoc_mbox
+
+NIMBLE_SRC := $(wildcard $(NIMBLE)/nimble/controller/src/*.c) \
+	$(NIMBLE)/nimble/transport/src/transport.c \
+	$(NIMBLE)/nimble/transport/common/hci_h4/src/hci_h4.c \
+	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
+OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
+	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/main.c
+
+INC = -I$(EX)/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
+	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
+	-I$(NIMBLE)/nimble/transport/common/hci_h4/include -I$(NIMBLE)/porting/nimble/include
+ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLIC_ADDR))
+CFLAGS_COMMON = $(ID_DEFS) -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
+ifeq ($(AES),hw)
+CFLAGS_COMMON += -DMG_AES_HW
+endif
+
+.PHONY: native rv32 test smoke check-nimble
+check-nimble:
+	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
+
+SYSCFG_YMLS := $(NIMBLE)/nimble/drivers/sdrsoc/syscfg.yml $(NIMBLE)/nimble/transport/sdrsoc_mbox/syscfg.yml
+$(OUT)/%/include/syscfg/syscfg.h: $(EX)/cfg/syscfg.yml $(EX)/tools/nimble_syscfg.py $(SYSCFG_YMLS)
+	@mkdir -p $(OUT)/$*
+	$(PYTHON) -I $(EX)/tools/nimble_syscfg.py $(NIMBLE) $(EX)/cfg/syscfg.yml $@ > $(OUT)/$*.syscfg.txt
+
+vpath %.c $(sort $(dir $(NIMBLE_SRC) $(OUR_SRC))) $(EX)/arch/native $(EX)/arch/rv32
+
+# ---- native --------------------------------------------------------------------------------------------------
+native: check-nimble $(OUT)/native/include/syscfg/syscfg.h
+	@mkdir -p $(OUT)/native/obj
+	$(MAKE) --no-print-directory -f $(EX)/Makefile T=native $(OUT)/native/sdrsoc-ll
+NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c))
+$(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h
+	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) $(INC) -c $< -o $@
+$(OUT)/native/sdrsoc-ll: $(NATIVE_OBJ)
+	gcc -o $@ $^
+
+# ---- rv32 ----------------------------------------------------------------------------------------------------
+RV       = riscv64-unknown-elf-
+RVARCH  ?= rv32imc_zicsr
+# the toolchain has no rv32imc multilib; libgcc/picolibc are taken from rv32im (C only changes code size)
+RVFLAGS  = -march=$(RVARCH) -mabi=ilp32 -Os -ffunction-sections -fdata-sections -specs=picolibc.specs
+rv32: check-nimble $(OUT)/rv32/include/syscfg/syscfg.h
+	@mkdir -p $(OUT)/rv32/obj
+	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32 $(OUT)/rv32/sdrsoc-ll.elf
+RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o
+$(OUT)/rv32/obj/%.o: %.c $(OUT)/rv32/include/syscfg/syscfg.h
+	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) $(INC) -c $< -o $@
+$(OUT)/rv32/obj/start.o: $(EX)/arch/rv32/start.S
+	$(RV)gcc $(RVFLAGS) -c $< -o $@
+$(OUT)/rv32/sdrsoc-ll.elf: $(RV_OBJ) $(EX)/arch/rv32/soc.ld
+	$(RV)gcc -march=rv32im -mabi=ilp32 -specs=picolibc.specs -nostartfiles -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld \
+	  -Wl,--defsym=vfprintf=__i_vfprintf -Wl,-Map,$(OUT)/rv32/sdrsoc-ll.map -o $@ $(RV_OBJ) -lc -lgcc
+	$(RV)size $@
+	$(RV)objcopy -O binary $@ $(OUT)/rv32/sdrsoc-ll.bin
+
+test:
+	$(PYTHON) -I $(EX)/test/test_ccm.py sw
+	$(PYTHON) -I $(EX)/test/test_ccm.py hw
+
+smoke:
+	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll

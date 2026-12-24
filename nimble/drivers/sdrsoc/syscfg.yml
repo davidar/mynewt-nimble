@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+#
+# Part of the NimBLE port to the SDR soft core (sdrsoc); MIT licensed (see porting/examples/sdrsoc/README.md).
+
+syscfg.defs:
+    MG_AES_HW:
+        description: >
+            Do AES-128 on the SoC's AES block (MG_AES_* registers, ccm_hw.c) and BLE AES-CCM in C on top of it.
+            When 0, aes128.c and ble_ccm.c are the table-driven software implementation, which is too slow for
+            an encrypted T_IFS reply on a ~120 MHz RV32 core (about 93 us per 27-byte PDU against about 16 us
+            on the block). The standalone build in porting/examples/sdrsoc sets the macro from AES=hw|sw.
+        value: 1

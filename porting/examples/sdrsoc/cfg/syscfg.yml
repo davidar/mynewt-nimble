@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+# NimBLE controller configuration for the SDR's soft core (overrides on top of NimBLE's own syscfg.yml
+# defaults; read by tools/nimble_syscfg.py). Rationale in README.md.
+syscfg.defs:
+    # names that only exist in packages we do not build (host, babblesim); declared so conditions resolve
+    BLE_HOST: 0
+    BABBLESIM: 0
+
+syscfg.vals:
+    # roles: central first, observer for scanning; broadcaster and peripheral are cheap and kept so the host sees a
+    # complete controller (peripheral misses events on data channels 27-36, which are outside the radio window)
+    BLE_ROLE_CENTRAL: 1
+    BLE_ROLE_PERIPHERAL: 1
+    BLE_ROLE_BROADCASTER: 1
+    BLE_ROLE_OBSERVER: 1
+    BLE_MAX_CONNECTIONS: 4
+
+    # the gateware is LE 1M only (BleRx / BleTx); no extended advertising, ISO, periodic, channel sounding
+    BLE_PHY_2M: 0
+    BLE_PHY_CODED: 0
+    BLE_EXT_ADV: 0
+    BLE_PERIODIC_ADV: 0
+    BLE_ISO: 0
+    BLE_VERSION: 54
+
+    # link-layer features
+    BLE_LL_CFG_FEAT_LE_ENCRYPTION: 1     # AES-CCM in the PHY driver (MG_AES_HW: on the SoC's AES block)
+    BLE_LL_CFG_FEAT_LE_CSA2: 1
+    BLE_LL_CFG_FEAT_DATA_LEN_EXT: 1
+    BLE_LL_CFG_FEAT_LL_PRIVACY: 0        # later: software RPA resolution (ble_hw_resolv_list_match)
+    BLE_LL_CFG_FEAT_CONN_PARAM_REQ: 1
+    BLE_LL_CFG_FEAT_LE_PING: 1
+    BLE_LL_MAX_PKT_SIZE: 251
+    BLE_LL_SCA: 20                       # 60 MS/s from the AD9361 reference, a few ppm; 20 is the next class up
+    BLE_HW_WHITELIST_ENABLE: 0           # software filter accept list
+    BLE_LL_RFMGMT_ENABLE_TIME: 0         # the radio is always on
+    BLE_LL_TX_PWR_DBM: 0
+    BLE_LL_DTM: 0
+    BLE_LL_HCI_VS: 1                     # NimBLE's vendor commands (the transport adds 0xFFF0)
+    BLE_LL_HCI_VS_EVENT_ON_ASSERT: 0     # its handler is Mynewt-only (__BKPT, __assert_func)
+    # public BD_ADDR: none here (NimBLE's default 0), because each controller needs its own. Give one at build
+    # time (make PUBLIC_ADDR=0x02AABBCCDDEE: a locally administered unicast address has bit 1 of the first byte
+    # set) or at run time with vendor command 0xFFF0 (nimble/transport/sdrsoc_mbox). BlueZ treats an all-zero
+    # address as no address.
+
+    # HCI towards the host: our mailbox transport; the controller itself is "native" to the LL side
+    BLE_TRANSPORT_HS: custom
+    BLE_TRANSPORT_LL: native
+    BLE_TRANSPORT_ACL_COUNT: 8
+    BLE_TRANSPORT_ACL_SIZE: 251
+    BLE_TRANSPORT_EVT_COUNT: 4
+    BLE_TRANSPORT_EVT_DISCARDABLE_COUNT: 16
+
+    # mynewt-core (kernel/os) settings the controller reads
+    OS_CPUTIME_FREQ: 1000000
+    OS_CPUTIME_TIMER_NUM: 0
+    MSYS_1_BLOCK_COUNT: 24
+    MSYS_1_BLOCK_SIZE: 292

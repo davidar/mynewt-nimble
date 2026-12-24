@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+#
+# Part of the NimBLE port to the SDR soft core (sdrsoc); MIT licensed (see porting/examples/sdrsoc/README.md).
+
+pkg.name: nimble/transport/sdrsoc_mbox
+pkg.description: >
+    HCI transport towards the host over the SDR SoC's byte mailbox, in H4 framing. Use with
+    BLE_TRANSPORT_HS: custom. Answers one vendor command itself (OGF 0x3F OCF 0x3F0, opcode 0xFFF0:
+    set the public BD_ADDR).
+pkg.author: "David A Roberts"
+pkg.keywords:
+    - ble
+    - bluetooth
+
+pkg.deps:
+    - nimble
+    - nimble/transport/common/hci_h4
+
+pkg.apis:
+    - ble_transport
