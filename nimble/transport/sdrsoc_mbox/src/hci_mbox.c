@@ -15,6 +15,7 @@
 #include "nimble/hci_common.h"
 #include "sdrsoc/arch.h"
 #include "ble/mg_txpwr.h"
+#include "ble/mg_phystat.h"
 
 /* The port's vendor commands, answered here before NimBLE sees it (OGF 0x3F, OCF 0x3F0; NimBLE's own vendor commands
  * use OCF 0x001..0x0FF). MG_VS_SET_PUBLIC_ADDR: 6 parameter bytes, the public BD_ADDR little-endian as in Read
@@ -26,6 +27,9 @@ extern int ble_ll_set_public_addr(const uint8_t *addr);
 /* MG_VS_TXPWR (OCF 0x3F1): the BLE transmit power policy, read or set (nimble/drivers/sdrsoc/include/ble/mg_txpwr.h,
  * porting/examples/sdrsoc/README.md "Transmit power"). Command Complete carries MG_TXPWR_REPLY_LEN (87) return parameter bytes. */
 #define MG_VS_TXPWR 0xFFF1
+/* MG_VS_PHYSTAT (OCF 0x3F2): PHY counters and the T_IFS / AES-CCM timing measured on the core
+ * (nimble/drivers/sdrsoc/include/ble/mg_phystat.h); no parameters = read, 0x01 = read and clear. 95 bytes back (the first 51 as in the original reply). */
+#define MG_VS_PHYSTAT 0xFFF2
 
 #define TXQ_SIZE (MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_LL_COUNT) + MYNEWT_VAL(BLE_TRANSPORT_EVT_COUNT) + \
                   MYNEWT_VAL(BLE_TRANSPORT_EVT_DISCARDABLE_COUNT))
@@ -52,13 +56,15 @@ _Static_assert(2 + 4 + MG_TXPWR_REPLY_LEN <= MYNEWT_VAL(BLE_TRANSPORT_EVT_SIZE),
 static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
-    uint8_t ret[MG_TXPWR_REPLY_LEN], nret = 0;
-    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR) {
+    uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 95 */
+    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT) {
         return 0;
     }
     uint8_t status = 0x12;
     if (op == MG_VS_TXPWR) {
         status = mg_txpwr_vs_cmd(cmd->data, cmd->length, ret, &nret);
+    } else if (op == MG_VS_PHYSTAT) {
+        status = mg_phystat_vs_cmd(cmd->data, cmd->length, ret, &nret);
     } else if (cmd->length == 6) {
         int i, any = 0;
         for (i = 0; i < 6; i++) {
@@ -70,6 +76,8 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
         }
     }
     ble_transport_free(cmd);
+    /* the event buffers must hold the longest reply (Command Complete: 2 header + 4 + return bytes) */
+    _Static_assert(2 + 4 + MG_PHYSTAT_LEN <= MYNEWT_VAL(BLE_TRANSPORT_EVT_SIZE), "BLE_TRANSPORT_EVT_SIZE < 0xFFF2 reply");
     struct ble_hci_ev *ev = ble_transport_alloc_evt(0);
     if (ev) {
         struct ble_hci_ev_command_complete *cc = (void *)ev->data;

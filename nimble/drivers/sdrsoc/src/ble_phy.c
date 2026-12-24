@@ -32,6 +32,7 @@
 #include "controller/ble_ll_conn.h"
 #include "ble/mg_txpwr.h"
 #include "ble/mg_rpa.h"
+#include "ble/mg_phystat.h"
 #include "sdrsoc/arch.h"
 #include "ble_ccm.h"
 
@@ -147,7 +148,18 @@ static struct {
     uint32_t slot_aa[MG_BLE_RF_SLOTS], slot_crc[MG_BLE_RF_SLOTS];
     uint8_t slot_own[MG_BLE_RF_SLOTS];
     struct hal_timer deaf_wfr;      /* window on a channel without a receiver: time out in software */
+    /* the peripheral's anchor window in flight (mg_role_stats) */
+    uint8_t win;                    /* 0 none, 1 anchor window, 2 transmit window */
+    uint32_t win_sof;               /* SOF stamp of the expected anchor */
 } p;
+struct mg_role_stats g_mg_role_stats;
+
+/* the connection the LL is running an event of, if it is in a connection event of that role */
+static struct ble_ll_conn_sm *conn_in_event(uint8_t role)
+{
+    struct ble_ll_conn_sm *sm = g_ble_ll_conn_cur_sm;
+    return sm && ble_ll_state_get() == BLE_LL_STATE_CONNECTION && sm->conn_role == role ? sm : NULL;
+}
 
 static struct txpwr_conn *tpc_of(const struct ble_ll_conn_sm *sm, int create)
 {
@@ -410,6 +422,18 @@ static uint32_t stamp_to_us(uint32_t stamp)
 
 static int32_t lead(uint32_t t) { return (int32_t)((t - stamp_now()) << 8) >> 8; }
 
+/* ---- T_IFS / CCM timing (mg_phystat.h, vendor command 0xFFF2) -------------------------------------------------- */
+struct mg_enc_timing g_mg_enc_timing = {.ifs_min_lead = 0xFFFF, .ifs_min_lead_enc = 0xFFFF};
+static uint16_t sat16(uint32_t v) { return v > 0xFFFE ? 0xFFFE : (uint16_t)v; }
+static void ccm_time(uint16_t *max, uint16_t *max_len, uint32_t s0, unsigned len)
+{
+    uint32_t d = (stamp_now() - s0) & STAMP_MASK;
+    if (d > *max) {
+        *max = sat16(d);
+        *max_len = (uint16_t)len;
+    }
+}
+
 static int rf_of_chan(uint8_t chan)
 {
     if (chan == 37) return 0;
@@ -471,6 +495,7 @@ static void deaf_wfr_cb(void *arg)
     if (p.state == BLE_PHY_STATE_RX && !p.rx_started) {
         p.state = BLE_PHY_STATE_IDLE;
         g_mg_phy_stats.wfr++;
+        p.win = 0;                  /* counted as per_deaf when armed */
         txo.await = 0;              /* a channel without a receiver: says nothing about the link */
         ble_ll_wfr_timer_exp(NULL);
     }
@@ -525,8 +550,14 @@ void ble_phy_transition_set(uint8_t trans, uint16_t usecs)
 int ble_phy_tx_set_start_time(uint32_t cputime, uint8_t rem_usecs)
 {
     uint32_t t = (us_to_stamp(cputime, rem_usecs) - TXA) & STAMP_MASK;
+    int cen = 0;
+#if MYNEWT_VAL(BLE_LL_ROLE_CENTRAL)
+    cen = conn_in_event(BLE_LL_CONN_ROLE_CENTRAL) != NULL;
+#endif
+    g_mg_role_stats.cen_ev += cen;
     if (lead(t) < 2 + 4 * US) {            /* BLE_AT needs >= 2 samples; keep 4 us for the push */
         g_mg_phy_stats.tx_late++;
+        g_mg_role_stats.cen_late += cen;
         ble_phy_disable();
         return BLE_PHY_ERR_TX_LATE;
     }
@@ -540,6 +571,17 @@ int ble_phy_rx_set_start_time(uint32_t cputime, uint8_t rem_usecs)
     uint32_t air = us_to_stamp(cputime, rem_usecs);
     int late = lead(air + RXA) < 0;
     p.rx_open_air = air;
+    p.win = 0;
+#if MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL)
+    struct ble_ll_conn_sm *sm = conn_in_event(BLE_LL_CONN_ROLE_PERIPHERAL);
+    if (sm) {
+        p.win = sm->periph_cur_tx_win_usecs ? 2 : 1;
+        p.win_sof = (us_to_stamp(sm->anchor_point, sm->anchor_point_usecs) + RXA) & STAMP_MASK;
+        g_mg_role_stats.per_win++;
+        g_mg_role_stats.per_txwin += p.win == 2;
+        g_mg_role_stats.per_deaf += p.slot < 0;
+    }
+#endif
     /* open: 2 us early (active clock accuracy, as the nRF driver) and one receiver grid step. Without a later
      * ble_phy_wfr_enable the window stays open (scanning): CLOSE is pushed out 139 ms and re-armed by the LL. */
     rx_arm(0, air + RXA - 2 * US - GRID, air + RXA + (1u << 23) - 1);
@@ -551,6 +593,9 @@ void ble_phy_wfr_enable(int txrx, uint8_t tx_phy_mode, uint32_t wfr_usecs)
     (void)txrx; (void)tx_phy_mode;
     /* the frame must have started by open + wfr; its SOF stamp then comes RXA later, after preamble + AA (40 us) */
     uint32_t close = p.rx_open_air + RXA + (wfr_usecs + 3) * US + GRID;
+    if (p.win == 1 && wfr_usecs > g_mg_role_stats.per_win_max_us) {
+        g_mg_role_stats.per_win_max_us = (uint16_t)(wfr_usecs > 0xFFFF ? 0xFFFF : wfr_usecs);
+    }
     rx_arm(1, p.rx_open_air + RXA - 2 * US - GRID, close);
 }
 
@@ -563,8 +608,9 @@ void ble_phy_set_txend_cb(ble_phy_tx_end_func cb, void *arg)
 int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
 {
     uint8_t hdr, att;
-    uint32_t t;
+    uint32_t t, eof = 0;
     unsigned len, n;
+    int ifs = 0;
 
     if (p.slot < 0) {
         g_mg_phy_stats.deaf++;
@@ -576,6 +622,8 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
     } else if (p.rx_eof_valid) {
         /* T_IFS after the frame just received: the BLE_IFS arithmetic (gateware BLE_IFS) on the captured EOF */
         t = (p.rx_eof + p.trans_us * US - MG_IFS_PORT_LAT - MG_RADIO_EXTRA) & STAMP_MASK;
+        ifs = 1;
+        eof = p.rx_eof;
     } else {
         ble_phy_disable();
         return BLE_PHY_ERR_RADIO_STATE;
@@ -590,14 +638,19 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
     txbuf[0] = hdr;
     if (p.enc && len) {
         uint8_t nonce[13];
+        uint32_t s0 = stamp_now();
         ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
         ble_ccm_encrypt(&p.aes, nonce, hdr & p.hdr_mask, &txbuf[2], len, &txbuf[2 + len]);
+        ccm_time(&g_mg_enc_timing.enc_max, &g_mg_enc_timing.enc_max_len, s0, len);
         len += 4;
     }
     txbuf[1] = (uint8_t)len;
 
     if (lead(t) < 2) {                      /* pducb + CCM took too long */
         g_mg_phy_stats.tx_late++;
+        if (ifs && p.enc) {
+            g_mg_enc_timing.ifs_late_enc++;
+        }
         ble_phy_disable();
         return BLE_PHY_ERR_TX_LATE;
     }
@@ -614,6 +667,29 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
     /* slot's AA / CRC init, and the frame's attenuation */
     cmd((uint32_t)MG_OP_BLE_SET << 24 | (uint32_t)(MG_SRC_BLE0 + p.slot) | 1u << 8 | (uint32_t)att << 16);
     cmd((uint32_t)MG_OP_BLE_AT << 24 | t);
+    if (ifs) {                              /* the T_IFS path, measured just after the arm (kept out of the
+                                             * path: the stamp read and the bookkeeping cost ~1.7 us before it) */
+        uint32_t now = stamp_now();
+        int32_t l = (int32_t)((t - now) << 8) >> 8;
+        uint16_t lu = sat16(l < 0 ? 0 : (uint32_t)l);
+        g_mg_enc_timing.ifs_n++;
+#if MYNEWT_VAL(BLE_LL_ROLE_PERIPHERAL)
+        g_mg_role_stats.per_ifs += conn_in_event(BLE_LL_CONN_ROLE_PERIPHERAL) != NULL;
+#endif
+        if (lu < g_mg_enc_timing.ifs_min_lead) {
+            g_mg_enc_timing.ifs_min_lead = lu;
+        }
+        if (p.enc) {
+            uint16_t used = sat16((now - eof) & STAMP_MASK);
+            g_mg_enc_timing.ifs_enc_n++;
+            if (lu < g_mg_enc_timing.ifs_min_lead_enc) {
+                g_mg_enc_timing.ifs_min_lead_enc = lu;
+            }
+            if (used > g_mg_enc_timing.ifs_max_used_enc) {
+                g_mg_enc_timing.ifs_max_used_enc = used;
+            }
+        }
+    }
     p.tx_armed = 1;
     p.tx_T = t;
     p.tx_air_us = (uint16_t)((1 + 4 + n + 3) * 8);
@@ -685,7 +761,21 @@ void ble_phy_isr_rx_hdr(void)
     p.rxhdr.rxinfo.channel = p.chan;
     p.rxhdr.rxinfo.phy = BLE_PHY_1M;
     p.rxhdr.rxinfo.phy_mode = BLE_PHY_MODE_1M;
-    p.rxhdr.beg_cputime = stamp_to_us((mg_rd(MG_RXC_SOF) - RXA) & STAMP_MASK);
+    uint32_t sof = mg_rd(MG_RXC_SOF) & STAMP_MASK;
+    p.rxhdr.beg_cputime = stamp_to_us((sof - RXA) & STAMP_MASK);
+    if (p.win) {
+        g_mg_role_stats.per_hit++;
+        if (p.win == 1) {
+            int32_t e = (int32_t)((sof - p.win_sof) << 8) >> 8;
+            uint32_t a = (uint32_t)(e < 0 ? -e : e);
+            g_mg_role_stats.per_err_n++;
+            g_mg_role_stats.per_err_sum += e;
+            if (a > g_mg_role_stats.per_err_max) {
+                g_mg_role_stats.per_err_max = sat16(a);
+            }
+        }
+        p.win = 0;
+    }
     p.rxhdr.rem_usecs = 0;
     p.rx_started = 1;
     g_mg_phy_stats.rx_hdr++;
@@ -728,7 +818,10 @@ void ble_phy_isr_rx_end(void)
 {
     uint8_t *b = (uint8_t *)rxbuf;
     uint32_t st = mg_rd(MG_RXC_STATUS);
-    unsigned n = (st >> 8) & 0xFF, len;
+    /* bytes captured: [15:8] plus bit 8 in [3]. An encrypted 250- or 251-byte payload is 256 / 257 bytes with
+     * header, length and MIC; reading only [15:8] took 1 for 257 and decrypted stale buffer contents (MIC failure,
+     * the LL ends the link with 0x3D) */
+    unsigned n = MG_RXC_STATUS_COUNT(st), len;
     mg_wr(MG_IRQ_ACK, MG_IRQ_RX_END);
     if (p.state != BLE_PHY_STATE_RX || !p.rx_started) {
         return;
@@ -749,11 +842,13 @@ void ble_phy_isr_rx_end(void)
         txpwr_rx_ack(b[0]);
         if (p.enc && len > 4) {
             uint8_t nonce[13];
+            uint32_t s0 = stamp_now();
             ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
             if (ble_ccm_decrypt(&p.aes, nonce, b[0] & p.hdr_mask, &b[2], len - 4, &b[2 + len - 4])) {
                 p.rxhdr.rxinfo.flags |= BLE_MBUF_HDR_F_MIC_FAILURE;
                 g_mg_phy_stats.rx_mic_err++;
             }
+            ccm_time(&g_mg_enc_timing.dec_max, &g_mg_enc_timing.dec_max_len, s0, len - 4);
             b[1] = (uint8_t)(len - 4);
         }
     } else {
@@ -777,6 +872,8 @@ void ble_phy_isr_rx_wfr(void)
     if (p.state == BLE_PHY_STATE_RX && !p.rx_started) {
         p.state = BLE_PHY_STATE_IDLE;
         g_mg_phy_stats.wfr++;
+        g_mg_role_stats.per_empty += p.win != 0;
+        p.win = 0;
         if (txo.await) {
             txo.await = 0;
             txpwr_outcome(txo.sm, TXO_WFR);     /* nothing came back after our frame */
@@ -821,6 +918,7 @@ void ble_phy_disable(void)
     }
     rx_disarm();
     txo.await = 0;
+    p.win = 0;
     p.state = BLE_PHY_STATE_IDLE;
     p.rx_started = 0;
     p.tx_at_valid = 0;
@@ -1014,3 +1112,59 @@ void ble_phy_encrypt_counter_set(uint64_t counter, uint8_t dir_bit)
 }
 void ble_phy_encrypt_disable(void) { p.enc = 0; }
 #endif
+
+/* Vendor command 0xFFF2 (mg_phystat.h): PHY counters and the T_IFS / CCM timing, all little-endian:
+ * [0] format (1); u32 tx_good, tx_late, rx_end, rx_crc_err, rx_mic_err, wfr, ifs_n, ifs_enc_n, ifs_late_enc;
+ * u16 ifs_min_lead, ifs_min_lead_enc, ifs_max_used_enc, dec_max, dec_max_len, enc_max, enc_max_len (stamps,
+ * 60 per us; 0xFFFF = nothing measured yet); then the connection-role block (struct mg_role_stats, 44 bytes). */
+static uint8_t *put32(uint8_t *o, uint32_t v) { o[0] = v; o[1] = v >> 8; o[2] = v >> 16; o[3] = v >> 24; return o + 4; }
+static uint8_t *put16(uint8_t *o, uint16_t v) { o[0] = v; o[1] = v >> 8; return o + 2; }
+uint8_t mg_phystat_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len)
+{
+    struct mg_enc_timing *e = &g_mg_enc_timing;
+    if (len > 1 || (len == 1 && in[0] != 0x01)) {
+        *out_len = 0;
+        return 0x12;
+    }
+    uint32_t s = mg_irq_save();            /* one consistent snapshot against the ISRs that update it */
+    uint8_t *o = out;
+    *o++ = MG_PHYSTAT_FORMAT;
+    o = put32(o, g_mg_phy_stats.tx_good);
+    o = put32(o, g_mg_phy_stats.tx_late);
+    o = put32(o, g_mg_phy_stats.rx_end);
+    o = put32(o, g_mg_phy_stats.rx_crc_err);
+    o = put32(o, g_mg_phy_stats.rx_mic_err);
+    o = put32(o, g_mg_phy_stats.wfr);
+    o = put32(o, e->ifs_n);
+    o = put32(o, e->ifs_enc_n);
+    o = put32(o, e->ifs_late_enc);
+    o = put16(o, e->ifs_min_lead);
+    o = put16(o, e->ifs_min_lead_enc);
+    o = put16(o, e->ifs_max_used_enc);
+    o = put16(o, e->dec_max);
+    o = put16(o, e->dec_max_len);
+    o = put16(o, e->enc_max);
+    o = put16(o, e->enc_max_len);
+    struct mg_role_stats *r = &g_mg_role_stats;
+    o = put32(o, r->per_win);
+    o = put32(o, r->per_hit);
+    o = put32(o, r->per_empty);
+    o = put32(o, r->per_deaf);
+    o = put32(o, r->per_txwin);
+    o = put32(o, r->per_ifs);
+    o = put32(o, r->cen_ev);
+    o = put32(o, r->cen_late);
+    o = put32(o, r->per_err_n);
+    o = put32(o, (uint32_t)r->per_err_sum);
+    o = put16(o, r->per_win_max_us);
+    o = put16(o, r->per_err_max);
+    if (len == 1) {
+        memset(r, 0, sizeof(*r));
+        memset(&g_mg_phy_stats, 0, sizeof(g_mg_phy_stats));
+        memset(e, 0, sizeof(*e));
+        e->ifs_min_lead = e->ifs_min_lead_enc = 0xFFFF;
+    }
+    mg_irq_restore(s);
+    *out_len = (uint8_t)(o - out);
+    return 0;
+}

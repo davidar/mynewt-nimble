@@ -4,7 +4,8 @@
   hw: ccm_hw.c on the AES block (the SDR SoC), modelled here with the gateware's measured latencies
       (INIT -> READY 15 clocks, NEXT -> VALID 53 clocks, Icarus simulation of the gateware) and checked against
       `cryptography`'s AESCCM
-Run: python3 -I test/bench_ccm.py [OUTDIR] [sw|hw ...]"""
+Run: python3 -I test/bench_ccm.py [OUTDIR] [sw|hw ...] [LEN ...]   (payload lengths, default 27 179 251;
+179 = a 172-byte application payload + ATT 3 + L2CAP 4 in one data-length-extended PDU)"""
 import os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 drv = os.path.join(here, "..", "..", "..", "..", "nimble", "drivers", "sdrsoc", "src")
@@ -88,7 +89,8 @@ def check(s, dev, length):
 def main():
     args = sys.argv[1:]
     modes = [a for a in args if a in ("sw", "hw")] or ["sw", "hw"]
-    rest = [a for a in args if a not in ("sw", "hw")]
+    lens = [int(a) for a in args if a.isdigit()] or [27, 179, 251]
+    rest = [a for a in args if a not in ("sw", "hw") and not a.isdigit()]
     out = rest[0] if rest else os.path.join(here, "..", "build", "bench")
     os.makedirs(out, exist_ok=True)
     for mode in modes:
@@ -103,7 +105,7 @@ def main():
                     print(f"{mode} {opt}: init (key schedule{' + tables' if mode == 'sw' else ': 4 words'}) "
                           f"{st['insns']} insns" + (f"; IO load +{IO_LD_EXTRA}, IO store +{IO_ST_EXTRA} cycles"
                                                      if mode == "hw" else ""))
-                runs = [("block", ()), ("block", ()), ("enc", (27,)), ("dec", (27,)), ("enc", (251,)), ("dec", (251,))]
+                runs = [("block", ()), ("block", ())] + [(n, (L,)) for L in lens for n in ("enc", "dec")]
                 for k, (name, a) in enumerate(runs):
                     if name == "enc":
                         s.mem[s.sym["g_buf"]:s.sym["g_buf"] + a[0]] = bytes(a[0])

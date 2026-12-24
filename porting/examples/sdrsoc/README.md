@@ -205,22 +205,103 @@ the Core specification's ah() sample RPA reported as its public identity, a stra
 as on air, network and device privacy modes, and our own advertising from a rotating RPA. `make rpa-bench` checks
 the driver's list on the RV32 simulator, software and AES-block builds, and prints the cost per frame.
 
+## Peripheral role
+
+`BLE_ROLE_PERIPHERAL` is on: connectable advertising (ADV_IND, ADV_DIRECT_IND) and connections as peripheral are
+NimBLE's own code. The PHY gives the peripheral what it gives the central, plus one thing: the LL calls
+`ble_phy_rx_set_start_time()` at the anchor minus the window widening, and `ble_phy_wfr_enable()` with the window
+length. The capture block's open / close stamps are that window (open = anchor - widening + RXA, close = open + the
+window); a frame whose SOF falls inside it starts the event, `rx_hdr` stamps it, and NimBLE re-syncs its anchor
+from that stamp (`ble_ll_conn_periph_set_last_anchor`). The first event after CONNECT_IND uses the transmit window
+(1.25 ms after the CONNECT_IND + WinOffset, WinSize long) the same way. The reply to the central goes out at T_IFS
+by the same BLE_AT path as a SCAN_RSP. Peripheral latency is LL scheduling only: skipped events never reach the PHY.
+
+On a channel no receiver hears (data channels 27-36), `rx_set_start_time` arms nothing and the WFR fires at the
+window's end: the event is missed as if the central had been silent. The supervision timeout covers it; at a
+quarter of the channels deaf, a 7.5 ms link with a 720 ms timeout never comes close.
+
+Vendor command 0xFFF2 (below) counts the peripheral's windows: anchor windows armed, frames that arrived in them,
+empty windows, windows on deaf channels, transmit windows, replies at T_IFS as peripheral, the widest window asked
+for, and the anchor error (the received SOF stamp against the expected anchor, sum and largest). Central events
+started and those armed too late are counted too.
+
+`make air-test` (`test/conn_air.py`) runs two native builds on a simulated air (`arch/native/sim.c` with
+`MG_AIR_FD`, `test/airsim.py`): a Bumble central on one, a Bumble peripheral with a GATT service on the other, both
+over HCI. Frames go out at BLE_AT, and a capture block hears them if it is armed on that channel and access
+address with the SOF inside its window; the coordinator runs one virtual clock across both. The test: a full
+channel map (24 % of the peripheral's windows on deaf channels, the link holds), the core channel map, GATT read /
+write / notify with a 247-byte MTU and 251-byte data length, a connection parameter update to 15 ms with latency 4
+(about one anchor window per five central events), LE Secure Connections pairing and encrypted traffic, a bond
+with IRKs, then a reconnection with both sides on RPAs and address resolution on (the advertiser's AdvA and the
+CONNECT_IND's InitA resolved through each side's resolving list), encrypted with the bonded key, and a supervision
+timeout when the central stops. CPU time costs no virtual time there, so T_IFS is not measured by it: the
+peripheral's T_IFS path is measured on the core instead (Verilator against a scripted central, table below).
+
 ## Timing budget
 
 | measurement | value | how it was measured |
 |---|---|---|
 | interrupt entry to the first register access | 60 clocks at 120 MHz | Verilator, the SoC with a trivial handler |
-| end of a SCAN_REQ to the SCAN_RSP's transmit command | 25.6 us (3,075 clocks) of the 150 us T_IFS | Verilator, the SoC running this firmware |
-| CCM of a 27-byte PDU on the AES block | about 16 us | instruction-set simulation of this code with the block's measured latencies |
+| end of a SCAN_REQ to the SCAN_RSP's transmit command | 25.6 us (3,075 clocks) of the 150 us T_IFS; 30.6 us (3,673 clocks) with the peripheral role, privacy and the RSSI telemetry | Verilator, the SoC running this firmware |
+| end of the central's frame to the peripheral's reply transmit command (unencrypted, empty replies) | 32.4 / 34.2 / 36.6 us min / mean / max over 29 connection events | Verilator, the SoC running this firmware against a scripted central |
+| CCM (encrypt, or decrypt + MIC check) of a 27 / 183 / 251-byte payload on the AES block | 19.4 / 64.5 / 84.3 us (first call 27.7 us at 27 bytes) | Verilator, VexRiscv with the AES block running `ccm_hw.c` |
+| the same, instruction-set simulation | about 16 / 51 / 68 us | `test/bench_ccm.py` (assumed cache and IO costs: about 20 % low against the core) |
 | CCM of a 27-byte PDU in software | about 93 us | the same simulator, software AES with caches |
-| CCM of a 251-byte PDU on the AES block | about 68 us | the same simulator |
 | resolving a new RPA against 1 / 8 IRKs on the AES block | about 8 / 37 us | the same simulator (`make rpa-bench`) |
 | the same RPA again (cache hit) / an address that is not an RPA | about 2.3 / 0.9 us | the same simulator |
 
 Software CCM leaves too little of the T_IFS budget for an encrypted reply, which is why the AES block exists.
+With it, an encrypted T_IFS reply fits whenever one of the two frames is empty or short (decrypt 251 bytes + an
+empty reply is about 115 us of the 144.5 us, with the base of about 29.5 us), but not when both carry
+long payloads (about 163 us for 183 + 183 bytes): see "Encryption".
 A new RPA against a full list (8 IRKs) adds about 37 us before a SCAN_REQ or CONNECT_IND is armed, inside the
 150 us T_IFS together with the 25.6 us above; software AES would need about 97 us for the same.
 `XCVR_PROC_DELAY_USECS` is 400 us, the lead the scheduler gives the PHY before an event.
+
+## Encryption
+
+`BLE_LL_CFG_FEAT_LE_ENCRYPTION` is on: the LL's encryption procedures (LL_ENC_REQ / RSP, START_ENC, pause / resume,
+LTK request) are NimBLE's own. The driver does the CCM: `ble_phy_tx` encrypts the payload and appends the MIC before
+pushing the frame; `ble_phy_isr_rx_end` decrypts and checks the MIC before `ble_ll_rx_end`, and flags a failure
+(`BLE_MBUF_HDR_F_MIC_FAILURE`), on which NimBLE ends the link with 0x3D unless the frame is a retransmission (its
+counter no longer matches). Empty PDUs are neither encrypted nor checked. The header mask leaves SN, NESN and MD out
+of the authenticated header byte.
+
+`BLE_LL_SUPP_MAX_RX_BYTES` is 247 (cfg/syscfg.yml): an encrypted Length counts the MIC, and the gateware's
+data-slot length check (a gateware setting, default 251) cuts anything longer as noise, so the peer is told not to
+send more than 247 + 4.
+
+The capture count is 9 bits (`MG_RXC_STATUS` [15:8] and [3], `MG_RXC_STATUS_COUNT`): an encrypted 250- or
+251-byte payload is 256 or 257 bytes on air with header, length and MIC. A driver that reads only [15:8]
+decrypts stale buffer contents for such a frame, and the link ends with a MIC failure.
+
+Timing on the board's core (Verilator, VexRiscv with the AES block, warm caches): encrypt or decrypt + MIC check
+takes about 11.7 us + 0.29 us per payload byte (19.4 us at 27 bytes, 64.5 at 183, 84.3 at 251); interrupts are
+masked for that long. A reply at T_IFS must be armed within 144.5 us of the received frame's EOF stamp, and the
+unencrypted path already takes about 29.5 us (SCAN_RSP, Verilator: 25.6 us before the RSSI-line telemetry; the
+peripheral's connection reply 34.2 us mean on the same bench, see "Timing budget"; on air 0xFFF2 below measures
+it). So:
+
+- received frame long, reply empty or short (the usual case, including a 176-byte notification): fits;
+- both long (more than about 160 bytes each, with data length extension): the reply is late, `ble_phy_tx` returns
+  `BLE_PHY_ERR_TX_LATE`, and the LL ends the connection event. The PDU goes out at the next event; no counter moves,
+  the received frame is acknowledged then. Throughput, not correctness.
+
+Vendor command 0xFFF2 (`include/ble/mg_phystat.h`; no parameters = read, `0x01` = read and clear) reports the PHY
+counters and the timing as measured on the core in sample stamps (60 per us): replies armed at T_IFS (all and
+encrypted), encrypted replies refused as late, the least time left before T when BLE_AT went out, the most time from
+EOF to BLE_AT on encrypted links, and the longest decrypt and encrypt with their lengths. 51 return bytes: format 1;
+u32 tx_good, tx_late, rx_end, rx_crc_err, rx_mic_err, wfr, ifs_n, ifs_enc_n, ifs_late_enc; u16 ifs_min_lead,
+ifs_min_lead_enc, ifs_max_used_enc, dec_max, dec_max_len, enc_max, enc_max_len. Then 44 more bytes follow
+(95 in all, format still 1, so a reader of the first 51 keeps working): u32 per_win, per_hit, per_empty, per_deaf,
+per_txwin, per_ifs, cen_ev, cen_late, per_err_n; i32 per_err_sum; u16 per_win_max_us, per_err_max (see "Peripheral
+role"; anchor errors in stamps). The Command Complete is then 101 bytes, so `BLE_TRANSPORT_EVT_SIZE` is 104
+(`hci_mbox.c` checks the size at build time).
+
+`make enc-test` is a unit test of the driver's part (the LL stubbed, the AES block modelled): frames against an
+independent CCM, loopback, MIC failures (payload, MIC, LLID, counter, direction, key), the header mask, empty PDUs,
+27 / 183 / 251-byte payloads (the last one through the 9-bit count), encryption off, an encrypted T_IFS reply and a
+late one, 0xFFF2.
 
 ## What has run on air
 
@@ -244,8 +325,10 @@ make smoke          # HCI bring-up, LE Encrypt against the cryptography package,
                     # transmit power (vendor commands, BLE_SET attenuation), also against an image without the scale,
                     # and LL privacy against injected advertising PDUs
 make txpwr-test     # the per-connection transmit power policy, the driver with the LL stubbed
+make enc-test       # the driver's link-layer encryption, the LL stubbed
 make test           # 400 random CCM vectors against cryptography's AESCCM, software and AES-block paths
 make rpa-bench      # the resolving list on the RV32 simulator: checks and cycles per frame (after make rv32)
+make air-test       # two native builds on a simulated air: Bumble central and peripheral, GATT, pairing, privacy
 ```
 
 For the soft core, with `gcc-riscv64-unknown-elf` 14.2.0 and `picolibc-riscv64-unknown-elf` 1.8.10 (Debian
@@ -261,8 +344,9 @@ it also works as `make -f <tree>/porting/examples/sdrsoc/Makefile rv32` from any
 a submodule of another project. `NIMBLE` defaults to the root of the tree the Makefile is in, and `OUT` to `build/`
 next to the Makefile. Both can be overridden, for example `OUT=/path/to/out`.
 
-The default rv32 build is 57,946 bytes of text, 98 of data and 24,354 of bss including a 4 KB stack: about
-80 KB of the 256 KB RAM (LL privacy added 5,524 bytes of text and 856 of bss). `__FILE__` strings in assert messages are recorded relative to the tree root through
+The default rv32 build is about 63.5 KB of text and 28.5 KB of data and bss including a 4 KB stack: about 92 KB
+of the 256 KB RAM. The peripheral role accounts for about 3.1 KB of the text and LL privacy for about 5.5 KB of
+the text and 0.9 KB of bss. `__FILE__` strings in assert messages are recorded relative to the tree root through
 `PREFIX_MAP`, so the image does not depend on where the tree is checked out.
 
 Board identity is a set of build options, all empty by default so the tree carries no board's addresses:
@@ -276,9 +360,11 @@ make rv32 PUBLIC_ADDR=0x02AABBCCDDEE                  # public BD_ADDR at boot (
 - One receive capture: the link layer sees one channel at a time, although the gateware hears all of them.
 - Data channels 27-36 and advertising channel 39 are outside the radio window. As central the host should mask
   those channels. As peripheral about a quarter of connection events are missed when the central uses them.
+- The peripheral role has run only in simulation (the air simulator and the Verilator bench), not on air yet.
 - LE 1M only. No 2M, Coded PHY, extended or periodic advertising, ISO, or channel sounding.
 - LL privacy covers legacy advertising PDUs only (extended advertising is off). The resolving list is
-  checked in simulation only; no private-address peer has been resolved on air yet.
+  checked in simulation only (advertising PDUs, and a reconnection on RPAs in `make air-test`); no private-address
+  peer has been resolved on air yet.
 - The RNG is a ring-oscillator TRNG with von Neumann debiasing and SP 800-90B health tests in the fabric. Its
   min-entropy is still to be measured on the board, and there is no DRBG conditioner in firmware yet.
 - RSSI is a straight-line fit of the host's calibration (see "Transmit power"); the host re-sends it per gain.

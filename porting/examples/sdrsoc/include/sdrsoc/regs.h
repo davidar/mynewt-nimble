@@ -54,8 +54,10 @@
 #define MG_RXC_OPEN         0x4004  /* RW: [23:0] stamp: first SOF stamp accepted (windowed mode) */
 #define MG_RXC_CLOSE        0x4008  /* RW: [23:0] stamp: no SOF at or after this; at CLOSE with none -> RX_WFR */
 #define MG_RXC_ARM          0x400C  /* W: [0] arm (take the next matching frame), [1] disarm */
-#define MG_RXC_STATUS       0x4010  /* R: [1:0] state 0 idle 1 armed 2 receiving 3 done, [4] crc_ok, [5] wfr,
-                                     *    [15:8] bytes in BUF, [31:16] dropped (frames that ended while not armed) */
+#define MG_RXC_STATUS       0x4010  /* R: [1:0] state 0 idle 1 armed 2 receiving 3 done, [3] bit 8 of the byte count,
+                                     *    [4] crc_ok, [5] wfr, [15:8] bytes in BUF (low 8 bits; up to 264 with [3]),
+                                     *    [31:16] dropped (frames that ended while not armed) */
+#define MG_RXC_STATUS_COUNT(st) ((((st) >> 8) & 0xFFu) | (((st) >> 3) & 1u) << 8)
 #define MG_RXC_SOF          0x4014  /* R: [23:0] SOF stamp of the captured frame */
 #define MG_RXC_EOF          0x4018  /* R: [23:0] EOF stamp (the `now` BleTimedTx's BLE_IFS would use) */
 #define MG_RXC_RSSI         0x401C  /* R: [15:0] BleRx rssi (log code, as in the SOF word) */

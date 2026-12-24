@@ -3,8 +3,22 @@
  * a simulated machine. Time is the host's monotonic clock. The mailbox is stdin (H4 bytes from the host) and
  * stdout (H4 bytes to the host). The radio model records every command word (trace on stderr with MG_TRACE=1),
  * completes timed frames (BLE_AT) with SENT + DONE results at the right time, and closes receive windows with
- * RX_WFR. It receives only frames a test injects (MG_RX_INJECT below); an air model is a Verilator SoC
- * simulation's job. */
+ * RX_WFR. It receives frames a test injects (MG_RX_INJECT below), or, in air mode (MG_AIR_FD below), the frames
+ * other simulated controllers transmit.
+ *
+ * Air mode (MG_AIR_FD = a connected stream socket, test/airsim.py at the other end): time is virtual and shared by
+ * every controller on the air. The process runs until it would wait (mg_wfi), then reports IDLE with its next
+ * deadline and blocks; the coordinator advances the common clock to the earliest deadline of all (paced to wall
+ * time) and wakes everyone. CPU work takes no virtual time, so T_IFS replies always make it: the timing of the
+ * real path is measured on the SoC (Verilator, 0xFFF2), not here. HCI moves over the same socket. Every BLE_AT
+ * that is accepted is announced as a frame (air start, RF channel, access address, CRC init, bytes); a receiver
+ * captures it as the gateware would: armed on that RF channel with that access address, SOF inside the window
+ * (or after the arm when free running), delivered at EOF with SOF / EOF stamps on the latencies the driver assumes
+ * (regs.h), so the driver's T_IFS arithmetic lands the reply exactly 150 us after the frame. No collisions, no
+ * noise; a CRC init that differs gives a frame with a bad CRC. Messages: u8 type, u32 length LE, payload:
+ *   to the coordinator   'I' u64 deadline (samples)   'T' frame (below)   'X' u64 air start (cancelled)   'H' bytes
+ *   from it              'R' u64 now (samples)        'A' frame           'X' u64 air start               'H' bytes
+ *   frame = u64 air start (samples), u8 RF channel, u32 AA, u32 CRC init, then header, length, payload */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -27,7 +41,7 @@ static int trace;
 
 /* radio model */
 static uint32_t rxc_ctrl, rxc_open, rxc_close, rxc_state;
-static struct { uint32_t T, end_us; int pend; unsigned bytes; } tx;
+static struct { uint32_t T, end_us; int pend; unsigned bytes; uint64_t start, end_s; } tx;
 static unsigned push_bytes;
 static uint32_t txr_fifo[16][2]; static int txr_h, txr_t;
 static uint32_t ncmd;
@@ -43,6 +57,24 @@ static uint32_t inj_next_us, inj_period_us;
 static uint8_t rxc_buf[MG_RXC_BUF_LEN];
 static unsigned rxc_n;
 static uint32_t rxc_sof, rxc_eof;
+static int rxc_crc_ok = 1;
+
+/* air mode */
+#define AIR_TXA (MG_TX_LATENCY + MG_RADIO_EXTRA / 2)                 /* BLE_AT T -> first sample on air (ble_phy.c TXA) */
+#define AIR_RXA (MG_RX_SOF_LATENCY + (MG_RADIO_EXTRA - MG_RADIO_EXTRA / 2))   /* first sample on air -> SOF stamp */
+#define AIR_EOFD (MG_IFS_PORT_LAT + MG_RADIO_EXTRA - AIR_TXA)        /* last sample on air -> EOF stamp: the driver's
+                                                                      * T_IFS arm (EOF + 9000 - 245 - 87) then starts
+                                                                      * the reply 150 us after the frame on air */
+#define AIR_MAX 16
+static struct air_frame { uint64_t start, sof, eof; uint8_t rf; uint32_t aa, crc; unsigned n; uint8_t b[MG_RXC_BUF_LEN]; }
+    airq[AIR_MAX];
+static int air_n;
+static uint32_t slot_aa[MG_BLE_RF_SLOTS], slot_crc[MG_BLE_RF_SLOTS];
+static uint8_t pushbuf[MG_RXC_BUF_LEN];
+static unsigned set_slot, set_own;
+static uint64_t rxc_arm_s;
+static uint8_t hci_out[4096]; static unsigned hci_out_n;
+static uint32_t air_stats[6];        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
 
 static uint64_t ns_now(void)
 {
@@ -51,7 +83,9 @@ static uint64_t ns_now(void)
     return (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
 }
 static uint64_t t0;
-static uint64_t samples(void) { return (ns_now() - t0) * 60 / 1000; }
+static int air_fd = -1;              /* air mode: the coordinator's socket */
+static uint64_t vsamp;               /* air mode: the common virtual clock, samples */
+static uint64_t samples(void) { return air_fd >= 0 ? vsamp : (ns_now() - t0) * 60 / 1000; }
 static uint32_t us_now(void) { return (uint32_t)(samples() / 60); }
 static uint32_t stamp_of_samples(uint64_t s) { return (uint32_t)s & 0xFFFFFF; }
 
@@ -93,11 +127,130 @@ static void inj_deliver(void)
     rxc_eof = stamp_of_samples(samples());
     rxc_sof = (rxc_eof - (rxc_n + 3) * 8 * 60) & 0xFFFFFF;    /* SOF after preamble + AA; EOF after the CRC */
     rxc_state = 3;
+    rxc_crc_ok = 1;
     irq_latch |= MG_IRQ_RX_HDR | MG_IRQ_RX_END;
     inj_next_us = us_now() + inj_period_us;
     if (trace) {
         fprintf(stderr, "[%10u us] rx inject %u: %u bytes\n", us_now(), k, rxc_n);
     }
+}
+
+static void air_put(uint8_t type, const void *a, unsigned na, const void *b, unsigned nb)
+{
+    uint8_t h[5] = {type, (uint8_t)(na + nb), (uint8_t)((na + nb) >> 8), (uint8_t)((na + nb) >> 16), 0};
+    const uint8_t *parts[3] = {h, a, b};
+    unsigned lens[3] = {5, na, nb};
+    for (int k = 0; k < 3; k++) {
+        for (unsigned off = 0; off < lens[k];) {
+            ssize_t r = write(air_fd, parts[k] + off, lens[k] - off);
+            if (r <= 0) {
+                exit(0);                     /* the coordinator went away */
+            }
+            off += (unsigned)r;
+        }
+    }
+}
+
+static void air_get(void *d, unsigned n)
+{
+    for (unsigned off = 0; off < n;) {
+        ssize_t r = read(air_fd, (uint8_t *)d + off, n - off);
+        if (r <= 0) {
+            exit(0);
+        }
+        off += (unsigned)r;
+    }
+}
+
+static void hci_flush(void)
+{
+    if (air_fd >= 0 && hci_out_n) {
+        air_put('H', hci_out, hci_out_n, NULL, 0);
+        hci_out_n = 0;
+    }
+}
+
+static uint64_t s64(uint32_t stamp)  /* a 24-bit stamp within +-2^23 of now -> the 64-bit sample count */
+{
+    uint64_t now = samples();
+    int32_t d = (int32_t)(((stamp - (uint32_t)now) & 0xFFFFFF) << 8) >> 8;
+    return now + (int64_t)d;
+}
+
+static void air_frame_in(const uint8_t *m, unsigned len)
+{
+    struct air_frame *f;
+    if (len < 17 || air_n == AIR_MAX) {
+        return;
+    }
+    f = &airq[air_n++];
+    memcpy(&f->start, m, 8);
+    f->rf = m[8];
+    memcpy(&f->aa, m + 9, 4);
+    memcpy(&f->crc, m + 13, 4);
+    f->n = len - 17 < MG_RXC_BUF_LEN ? len - 17 : MG_RXC_BUF_LEN;
+    memcpy(f->b, m + 17, f->n);
+    f->sof = f->start + AIR_RXA;
+    f->eof = f->start + (uint64_t)(1 + 4 + f->n + 3) * 8 * 60 + AIR_EOFD;
+}
+
+static void air_drop(int k)
+{
+    airq[k] = airq[--air_n];
+}
+
+/* the capture block on air mode: would it take frame f (armed, its channel, its AA, SOF inside the window)? */
+static int air_match(const struct air_frame *f)
+{
+    unsigned slot = (rxc_ctrl >> 8) & 31;
+    if (rxc_state != 1 || slot >= MG_BLE_RF_SLOTS || f->rf != slot || f->aa != slot_aa[slot]) {
+        return 0;
+    }
+    if (rxc_ctrl & (1u << 16)) {
+        uint32_t sof = (uint32_t)f->sof & 0xFFFFFF;
+        return ((sof - rxc_open) & 0xFFFFFF) < ((rxc_close - rxc_open) & 0xFFFFFF);
+    }
+    return f->sof >= rxc_arm_s;
+}
+
+/* frames whose EOF has passed: captured if the capture block takes them, else gone */
+static void air_rx(void)
+{
+    uint64_t now = samples();
+    for (int k = 0; k < air_n;) {
+        struct air_frame *f = &airq[k];
+        if (now < f->eof) {
+            k++;
+            continue;
+        }
+        if (air_match(f)) {
+            memcpy(rxc_buf, f->b, f->n);
+            rxc_n = f->n;
+            rxc_sof = (uint32_t)f->sof & 0xFFFFFF;
+            rxc_eof = (uint32_t)f->eof & 0xFFFFFF;
+            rxc_crc_ok = f->crc == slot_crc[f->rf];
+            rxc_state = 3;
+            irq_latch |= MG_IRQ_RX_HDR | MG_IRQ_RX_END;
+            air_stats[1]++;
+            if (trace) {
+                fprintf(stderr, "[%10u us] rx air rf %u: %u bytes%s\n", us_now(), f->rf, f->n, rxc_crc_ok ? "" : " (bad CRC)");
+            }
+        } else {
+            air_stats[2]++;
+        }
+        air_drop(k);
+    }
+}
+
+/* a windowed capture with no frame by CLOSE ends in RX_WFR, unless a frame that started inside the window is on air */
+static int air_receiving(void)
+{
+    for (int k = 0; k < air_n; k++) {
+        if (air_match(&airq[k]) && airq[k].sof <= samples()) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void radio_cmd(uint32_t w)
@@ -108,8 +261,30 @@ static void radio_cmd(uint32_t w)
         fprintf(stderr, "[%10u us] cmd %08x\n", us_now(), w);
     }
     switch (op) {
-    case MG_OP_BLE_PUSH3: push_bytes += 3; break;
-    case MG_OP_BLE_PUSH1: push_bytes += 1; break;
+    case MG_OP_BLE_PUSH3:
+        for (int j = 0; j < 3 && push_bytes < MG_RXC_BUF_LEN; j++) pushbuf[push_bytes++] = (uint8_t)(w >> (8 * j));
+        break;
+    case MG_OP_BLE_PUSH1:
+        if (push_bytes < MG_RXC_BUF_LEN) pushbuf[push_bytes++] = (uint8_t)w;
+        break;
+    case MG_OP_BLE_SLOT: {
+        unsigned sel = (w >> 21) & 7, sl = (w >> 16) & 31;
+        if (sel == 7) {
+            for (unsigned j = 0; j < MG_BLE_RF_SLOTS; j++) {
+                if (sl == 31 || sl == j) { slot_aa[j] = 0x8E89BED6u; slot_crc[j] = 0x555555u; }
+            }
+        } else if (sl < MG_BLE_RF_SLOTS) {
+            if (sel == 0) slot_aa[sl] = (slot_aa[sl] & 0xFFFF0000u) | (w & 0xFFFF);
+            if (sel == 1) slot_aa[sl] = (slot_aa[sl] & 0xFFFFu) | (w & 0xFFFF) << 16;
+            if (sel == 2) slot_crc[sl] = (slot_crc[sl] & 0xFF0000u) | (w & 0xFFFF);
+            if (sel == 3) slot_crc[sl] = (slot_crc[sl] & 0xFFFFu) | (w & 0xFF) << 16;
+        }
+        break;
+    }
+    case MG_OP_BLE_SET:
+        set_slot = (w & 0x3F) - MG_SRC_BLE0;
+        set_own = (w >> 8) & 1;
+        break;
     case MG_OP_BLE_AT: {
         uint32_t T = w & 0xFFFFFF, now = stamp_of_samples(samples());
         uint32_t lead = (T - now) & 0xFFFFFF;
@@ -123,6 +298,22 @@ static void radio_cmd(uint32_t w)
             tx.bytes = push_bytes;
             /* air end: T + 7 + (1 + 4 + n + 3) * 8 us */
             tx.end_us = us_now() + (lead + MG_TX_LATENCY) / 60 + (8 + push_bytes) * 8;
+            if (air_fd >= 0) {
+                uint8_t m[17];
+                uint32_t aa = 0x8E89BED6u, crc = 0x555555u;
+                if (set_own && set_slot < MG_BLE_RF_SLOTS) {
+                    aa = slot_aa[set_slot];
+                    crc = slot_crc[set_slot];
+                }
+                tx.start = samples() + lead + AIR_TXA;
+                tx.end_s = tx.start + (uint64_t)(8 + push_bytes) * 8 * 60;
+                memcpy(m, &tx.start, 8);
+                m[8] = (uint8_t)set_slot;
+                memcpy(m + 9, &aa, 4);
+                memcpy(m + 13, &crc, 4);
+                air_put('T', m, 17, pushbuf, push_bytes);
+                air_stats[0]++;
+            }
             if (trace) {
                 fprintf(stderr, "[%10u us] BLE_AT T=%06x lead %u samples (%.1f us), %u bytes\n", us_now(), T, lead,
                         lead / 60.0, push_bytes);
@@ -134,6 +325,10 @@ static void radio_cmd(uint32_t w)
     case MG_OP_BLE_CTL:
         if ((w & 1) && tx.pend) {
             tx.pend = 0;
+            if (air_fd >= 0) {
+                air_put('X', &tx.start, 8, NULL, 0);
+                air_stats[3]++;
+            }
             txr_push(tx.T, MG_ST_CANCELLED << 16);
         }
         break;
@@ -146,19 +341,23 @@ static uint32_t pending(void)
 {
     uint32_t p = irq_latch;
     uint32_t now_us = us_now();
-    if (tx.pend && (int32_t)(now_us - tx.end_us) >= 0) {
+    if (tx.pend && (air_fd >= 0 ? samples() >= tx.end_s : (int32_t)(now_us - tx.end_us) >= 0)) {
         tx.pend = 0;
         txr_push(tx.T, MG_ST_SENT << 16);
         txr_push(tx.T, MG_ST_DONE << 16);
     }
     if (txr_h != txr_t) p |= MG_IRQ_TX_RES;
+    if (air_fd >= 0) {
+        air_rx();
+        p |= irq_latch & (MG_IRQ_RX_HDR | MG_IRQ_RX_END);
+    }
     if (inj_due()) {
         inj_deliver();
         p |= irq_latch & (MG_IRQ_RX_HDR | MG_IRQ_RX_END);
     }
     if (rxc_state == 1 && (rxc_ctrl & (1u << 16))) {
         uint32_t now = stamp_of_samples(samples());
-        if (((now - rxc_close) & 0xFFFFFF) < (1u << 23)) {
+        if (((now - rxc_close) & 0xFFFFFF) < (1u << 23) && !(air_fd >= 0 && air_receiving())) {
             rxc_state = 0;
             irq_latch |= MG_IRQ_RX_WFR;
             p |= MG_IRQ_RX_WFR;
@@ -232,13 +431,13 @@ uint32_t mg_rd(uint32_t off)
     case MG_TMR_CMP: return cmp;
     case MG_TMR_CMP_EN: return cmp_en;
     case MG_MBX_RX:
-        if (rxh == rxt) poll_stdin(0);
+        if (rxh == rxt && air_fd < 0) poll_stdin(0);
         if (rxh != rxt) return (1u << 8) | rxq[rxh++ & 4095];
         return 0;
     case MG_MBX_RX_LEVEL: return (uint32_t)(rxt - rxh);
     case MG_MBX_TX_SPACE: return 1024;
     case MG_CMD_SPACE: return 16;
-    case MG_RXC_STATUS: return rxc_state | (rxc_state == 3 ? 1u << 4 : 0) | rxc_n << 8;
+    case MG_RXC_STATUS: return rxc_state | (rxc_state == 3 && rxc_crc_ok ? 1u << 4 : 0) | (rxc_n & 0xFFu) << 8 | (rxc_n >> 8 & 1u) << 3;
     case MG_RXC_SOF: return rxc_sof;
     case MG_RXC_EOF: return rxc_eof;
     case MG_RXC_RSSI: return 100;
@@ -268,14 +467,22 @@ void mg_wr(uint32_t off, uint32_t v)
     case MG_SYS_SCRATCH: scratch = v; break;
     case MG_TMR_CMP: cmp = v; break;
     case MG_TMR_CMP_EN: cmp_en = v & 1; break;
-    case MG_MBX_TX: { uint8_t b = (uint8_t)v; if (write(1, &b, 1) != 1) exit(3); break; }
-    case MG_X_MBX_TX_EOP: break;             /* packet boundary: the byte stream on stdout is self-delimiting */
+    case MG_MBX_TX:
+        if (air_fd >= 0) {
+            if (hci_out_n == sizeof(hci_out)) hci_flush();
+            hci_out[hci_out_n++] = (uint8_t)v;
+        } else {
+            uint8_t b = (uint8_t)v;
+            if (write(1, &b, 1) != 1) exit(3);
+        }
+        break;
+    case MG_X_MBX_TX_EOP: hci_flush(); break;   /* packet boundary: the byte stream on stdout is self-delimiting */
     case MG_CMD: radio_cmd(v); break;
     case MG_RXC_CTRL: rxc_ctrl = v; if (!(v & 1)) rxc_state = 0; break;
     case MG_RXC_OPEN: rxc_open = v; break;
     case MG_RXC_CLOSE: rxc_close = v; break;
     case MG_RXC_ARM:
-        if (v & 1) { rxc_state = 1; if (trace) fprintf(stderr, "[%10u us] rx arm slot %u %s open %06x close %06x\n",
+        if (v & 1) { rxc_state = 1; rxc_arm_s = samples(); if (trace) fprintf(stderr, "[%10u us] rx arm slot %u %s open %06x close %06x\n",
                                                         us_now(), (rxc_ctrl >> 8) & 31, (rxc_ctrl >> 16) & 1 ? "window" : "free",
                                                         rxc_open, rxc_close); }
         if (v & 2) rxc_state = 0;
@@ -288,8 +495,63 @@ uint32_t mg_irq_save(void) { uint32_t s = (uint32_t)irq_on; irq_on = 0; return s
 void mg_irq_restore(uint32_t s) { irq_on = (int)s; if (s) run_isrs(); }
 int mg_irq_enabled(void) { return irq_on; }
 
+/* air mode: report the next deadline, block until the coordinator wakes us (time, a frame, HCI bytes) */
+static void air_wfi(void)
+{
+    uint64_t now = samples(), dl = now + 20000 * 60;
+    if (pending() & irq_en & ~MG_IRQ_MBOX_TX) {
+        return;
+    }
+    if (cmp_en) {
+        int32_t d = (int32_t)(cmp - us_now());
+        if (d <= 0) return;
+        if ((now / 60 + (uint64_t)d) * 60 < dl) dl = (now / 60 + (uint64_t)d) * 60;
+    }
+    if (tx.pend && tx.end_s < dl) dl = tx.end_s;
+    if (rxc_state == 1 && (rxc_ctrl & (1u << 16))) {
+        uint64_t c = s64(rxc_close);
+        if (c > now && c < dl) dl = c;      /* past CLOSE with a frame on air: its EOF is the deadline */
+    }
+    for (int k = 0; k < air_n; k++) {
+        if (airq[k].eof < dl) dl = airq[k].eof;
+    }
+    if (dl <= now) dl = now + 1;
+    hci_flush();
+    air_put('I', &dl, 8, NULL, 0);
+    air_stats[4]++;
+    uint8_t h[5];
+    air_get(h, 5);
+    air_stats[5]++;
+    unsigned len = h[1] | h[2] << 8 | (unsigned)h[3] << 16;
+    static uint8_t m[8 + 17 + MG_RXC_BUF_LEN + 4096];
+    if (len > sizeof(m)) {
+        exit(4);
+    }
+    air_get(m, len);
+    switch (h[0]) {
+    case 'R': { uint64_t t; memcpy(&t, m, 8); if (t > vsamp) vsamp = t; break; }
+    case 'A': air_frame_in(m, len); break;
+    case 'X': {
+        uint64_t st; memcpy(&st, m, 8);
+        for (int k = 0; k < air_n; k++) if (airq[k].start == st) { air_drop(k); break; }
+        break;
+    }
+    case 'H': for (unsigned i = 0; i < len; i++) rxq[rxt++ & 4095] = m[i]; break;
+    case 'S': {                          /* stats request: answered as 'S' with the air counters */
+        air_put('S', air_stats, sizeof(air_stats), NULL, 0);
+        break;
+    }
+    default: exit(0);
+    }
+}
+
 void mg_wfi(void)
 {
+    if (air_fd >= 0) {
+        air_wfi();
+        return;
+    }
+    {
     /* sleep until the timer compare, a radio deadline, or stdin */
     int64_t wait_us = 20000;
     uint32_t now = us_now();
@@ -322,12 +584,21 @@ void mg_wfi(void)
             exit(0);
         }
     }
+    }
 }
+
 
 void mg_arch_init(void)
 {
     t0 = ns_now();
     trace = getenv("MG_TRACE") != NULL;
+    if (getenv("MG_AIR_FD")) {
+        air_fd = atoi(getenv("MG_AIR_FD"));
+        for (unsigned j = 0; j < MG_BLE_RF_SLOTS; j++) { slot_aa[j] = 0x8E89BED6u; slot_crc[j] = 0x555555u; }
+    }
+    if (getenv("MG_SEED")) {
+        srand((unsigned)atoi(getenv("MG_SEED")));
+    }
     inj_init();
     irq_on = 1;
 }

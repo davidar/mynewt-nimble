@@ -173,6 +173,22 @@ att = set_words(trace[n0:])
 check("advertising stays at full scale (0 dBm latched)", att and set(att) == {0}, f"{len(att)} frames {sorted(set(att))}")
 r = cmd(0x3F, VS_SET_TX_PWR, struct.pack("<b", 127)); check("VS Set TX Power default", r[0] == 0 and r[1] == 0, r.hex())
 
+# 0xFFF2: PHY counters + T_IFS / CCM timing (mg_phystat.h). No connection here: frames sent, nothing encrypted.
+VS_PHYSTAT = 0x3F2
+PHYSTAT = "<B9I7H9Ii2H"          # the original 51 bytes + the 44-byte connection-role block: 95
+NPS = 1 + struct.calcsize(PHYSTAT)
+r = cmd(0x3F, VS_PHYSTAT)
+check("phystat read: format 1, 95 bytes", r[0] == 0 and len(r) == NPS and r[1] == 1, r.hex())
+v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (0,) * 29
+check("phystat: frames sent, no MIC errors, no encrypted T_IFS reply, nothing encrypted yet",
+      v[1] > 0 and v[5] == 0 and v[8] == 0 and v[9] == 0 and v[11] == 0xFFFF and v[13] == 0 and v[14] == 0
+      and v[16] == 0, str(v))
+check("phystat role block: no connection, all zero", v[17:] == (0,) * 12, str(v[17:]))
+r = cmd(0x3F, VS_PHYSTAT, b"\x02"); check("phystat bad parameter refused", r[0] == 0x12, r.hex())
+r = cmd(0x3F, VS_PHYSTAT, b"\x01"); check("phystat read + clear", r[0] == 0 and len(r) == NPS)
+r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 29
+check("phystat cleared", v[1] == 0 and v[2] == 0 and v[7] == 0 and v[10] == 0xFFFF, str(v))
+
 open(os.environ.get("MG_TRACE_OUT", "/dev/null"), "w").write("\n".join(trace) + "\n")
 p.terminate()
 print("trace lines:", len(trace))

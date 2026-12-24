@@ -7,6 +7,10 @@
 #                 privacy against injected advertising PDUs (test/privacy_smoke.py)
 #   make rpa-bench  the resolving list on RV32IM (tools/rv32sim.py): checks and cycles per PDU (needs `make rv32`)
 #   make txpwr-test  unit test of the per-connection transmit power policy (ble_phy.c with the LL stubbed)
+#   make enc-test  unit test of the driver's link-layer encryption (CCM in ble_phy_tx / rx_end, MIC failures, T_IFS timing)
+#   make air-test  two native builds on a simulated air (test/airsim.py): a Bumble central connects to a Bumble
+#                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble)
+# CFG: the syscfg overrides (default cfg/syscfg.yml); another file gives a variant build, e.g. for footprints
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
 #   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
 #                vendor command 0xFFF0, hci_mbox.c)
@@ -44,14 +48,15 @@ ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke txpwr-test rpa-bench check-nimble
+.PHONY: native rv32 test smoke txpwr-test enc-test rpa-bench air-test check-nimble
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
 SYSCFG_YMLS := $(NIMBLE)/nimble/drivers/sdrsoc/syscfg.yml $(NIMBLE)/nimble/transport/sdrsoc_mbox/syscfg.yml
-$(OUT)/%/include/syscfg/syscfg.h: $(EX)/cfg/syscfg.yml $(EX)/tools/nimble_syscfg.py $(SYSCFG_YMLS)
+CFG ?= $(EX)/cfg/syscfg.yml
+$(OUT)/%/include/syscfg/syscfg.h: $(CFG) $(EX)/tools/nimble_syscfg.py $(SYSCFG_YMLS)
 	@mkdir -p $(OUT)/$*
-	$(PYTHON) -I $(EX)/tools/nimble_syscfg.py $(NIMBLE) $(EX)/cfg/syscfg.yml $@ > $(OUT)/$*.syscfg.txt
+	$(PYTHON) -I $(EX)/tools/nimble_syscfg.py $(NIMBLE) $(CFG) $@ > $(OUT)/$*.syscfg.txt
 
 vpath %.c $(sort $(dir $(NIMBLE_SRC) $(OUR_SRC))) $(EX)/arch/native $(EX)/arch/rv32
 
@@ -93,6 +98,12 @@ txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c
 	$(OUT)/txpwr_test
 
+enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
+	gcc -O1 -g -DMG_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) -I$(EX)/arch/native \
+	  -o $(OUT)/enc_test $(EX)/test/enc_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
+	  $(EX)/arch/native/aes_model.c
+	$(OUT)/enc_test
+
 smoke:
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll --no-txscale
@@ -100,3 +111,6 @@ smoke:
 
 rpa-bench:
 	$(PYTHON) -I $(EX)/test/rpa_bench.py $(OUT)
+
+air-test:
+	$(PYTHON) -I $(EX)/test/conn_air.py $(OUT)/native/sdrsoc-ll

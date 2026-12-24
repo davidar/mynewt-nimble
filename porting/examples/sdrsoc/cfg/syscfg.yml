@@ -32,6 +32,10 @@ syscfg.vals:
     BLE_LL_CFG_FEAT_CONN_PARAM_REQ: 1
     BLE_LL_CFG_FEAT_LE_PING: 1
     BLE_LL_MAX_PKT_SIZE: 251
+    # what we tell the peer it may send: 247, not 251. On an encrypted link the Length field counts the MIC, so a
+    # 251-byte payload is Length 255, and the gateware's data-slot length check (a gateware
+    # setting, default 251) cuts anything above 251 as noise. 247 + 4 = 251 passes it with no image change.
+    BLE_LL_SUPP_MAX_RX_BYTES: 247
     BLE_LL_SCA: 20                       # 60 MS/s from the AD9361 reference, a few ppm; 20 is the next class up
     BLE_HW_WHITELIST_ENABLE: 0           # software filter accept list
     BLE_LL_RFMGMT_ENABLE_TIME: 0         # the radio is always on
@@ -50,7 +54,7 @@ syscfg.vals:
     BLE_TRANSPORT_ACL_COUNT: 8
     BLE_TRANSPORT_ACL_SIZE: 251
     BLE_TRANSPORT_EVT_COUNT: 4
-    BLE_TRANSPORT_EVT_SIZE: 96           # vendor command 0xFFF1's Command Complete is 93 bytes (2 + 4 + 87); NimBLE's default is 70
+    BLE_TRANSPORT_EVT_SIZE: 104          # vendor command 0xFFF2's Command Complete is 101 bytes (2 + 4 + 95), 0xFFF1's 93; NimBLE's default is 70
     BLE_TRANSPORT_EVT_DISCARDABLE_COUNT: 16
 
     # mynewt-core (kernel/os) settings the controller reads
