@@ -10,6 +10,8 @@
 #include "os/os.h"
 #include "os/os_mbuf.h"
 #include "os/os_mempool.h"
+#include "os/os_cputime.h"
+#include "controller/ble_ll.h"
 #include "nimble/transport.h"
 #include "nimble/transport/hci_h4.h"
 #include "nimble/hci_common.h"
@@ -30,6 +32,42 @@ extern int ble_ll_set_public_addr(const uint8_t *addr);
 /* MG_VS_PHYSTAT (OCF 0x3F2): PHY counters and the T_IFS / AES-CCM timing measured on the core
  * (nimble/drivers/sdrsoc/include/ble/mg_phystat.h); no parameters = read, 0x01 = read and clear. 95 bytes back (the first 51 as in the original reply). */
 #define MG_VS_PHYSTAT 0xFFF2
+/* MG_VS_BUILD (OCF 0x3F3): which firmware this is, and the host-silence timer's state. No parameters. Returns
+ * silence_us (u32 LE, the timer's period, 0 = off), silence_resets (u32 LE, link-layer resets it made since boot),
+ * host_pkts (u32 LE, host-to-controller packets since boot), then the build id string (ASCII, no NUL). Firmware
+ * without it answers Unknown HCI Command, which is itself the answer "older than the host-silence timer". */
+#define MG_VS_BUILD 0xFFF3
+
+/* The firmware's identity: a tag (Makefile FW_TAG) plus the tree's git describe when the Makefile passes it. */
+#ifndef MG_FW_TAG
+#define MG_FW_TAG "sdrsoc-ll"
+#endif
+#ifndef MG_FW_GIT
+#define MG_FW_GIT "nogit"
+#endif
+#define MG_FW_BUILD_ID MG_FW_TAG " " MG_FW_GIT
+const char mg_fw_build_id[] = MG_FW_BUILD_ID;
+
+/* Host-silence timer. When the host stack reaches the controller over a network link (UDP) rather than a local
+ * device, a host process that dies sends no HCI Reset, and the controller would carry on advertising,
+ * scanning or holding connections for nobody. So: when no host-to-controller HCI packet has arrived for
+ * MG_HCI_HOST_SILENCE_US after one did (any byte counts), the link layer is reset exactly as by HCI Reset (ble_ll_reset: PHY off,
+ * scheduler stopped, scanning / advertising / initiating ended, every connection dropped without an LL_TERMINATE,
+ * packet queues flushed, event masks / filter accept list / resolving list / random address back to their defaults;
+ * the public address and the vendor-command state are kept), the H4 receiver is re-synchronised (a half-received
+ * packet is freed), and no event goes to the host (there is none). That is the idle state a new host's HCI Reset
+ * starts from. Once per silence: the next reset needs a host packet first. A host that is alive keeps it fed with a periodic
+ * harmless command (Read BD_ADDR every few seconds, for example). */
+#ifndef MG_HCI_HOST_SILENCE_US
+#define MG_HCI_HOST_SILENCE_US 30000000u
+#endif
+#ifndef MG_HCI_SILENCE_POLL_US
+#define MG_HCI_SILENCE_POLL_US 1000000u
+#endif
+static volatile uint32_t host_last;      /* os_cputime of the last host byte (written in the ISR) */
+static volatile uint8_t host_dirty;      /* a host packet came since the last silence reset */
+static uint32_t silence_resets, host_pkts;
+static struct ble_npl_callout silence_co;
 
 #define TXQ_SIZE (MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_LL_COUNT) + MYNEWT_VAL(BLE_TRANSPORT_EVT_COUNT) + \
                   MYNEWT_VAL(BLE_TRANSPORT_EVT_DISCARDABLE_COUNT))
@@ -57,11 +95,20 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
     uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 95 */
-    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT) {
+    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT && op != MG_VS_BUILD) {
         return 0;
     }
     uint8_t status = 0x12;
-    if (op == MG_VS_TXPWR) {
+    if (op == MG_VS_BUILD) {
+        uint32_t v[3] = {MG_HCI_HOST_SILENCE_US, silence_resets, host_pkts};
+        for (int k = 0; k < 12; k++) {
+            ret[nret++] = (uint8_t)(v[k / 4] >> (8 * (k % 4)));
+        }
+        for (const char *c = mg_fw_build_id; *c && nret < sizeof(ret); c++) {
+            ret[nret++] = (uint8_t)*c;
+        }
+        status = cmd->length == 0 ? 0 : 0x12;
+    } else if (op == MG_VS_TXPWR) {
         status = mg_txpwr_vs_cmd(cmd->data, cmd->length, ret, &nret);
     } else if (op == MG_VS_PHYSTAT) {
         status = mg_phystat_vs_cmd(cmd->data, cmd->length, ret, &nret);
@@ -96,6 +143,7 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
 
 static int frame_cb(uint8_t type, void *data)
 {
+    host_pkts++;
     switch (type) {
     case HCI_H4_CMD:
         if (vendor_cmd(data)) {
@@ -188,9 +236,41 @@ void hci_mbox_isr(void)
     uint8_t b;
     while ((r = mg_rd(MG_MBX_RX)) & (1u << 8)) {
         b = (uint8_t)r;
+        host_last = os_cputime_get32();  /* any host byte re-arms the silence timer (a half packet too) */
+        host_dirty = 1;
         hci_h4_sm_rx(&h4, &b, 1);
     }
     pump();
+}
+
+/* The H4 receiver back to "waiting for a packet type", freeing a buffer a half-received packet holds (a dead host
+ * may stop mid-packet on the byte-stream transport; NimBLE has ONE command buffer, so a leaked one would refuse every
+ * later command). Interrupts off: the mailbox ISR is the receiver's only other user. */
+static void h4_resync(void)
+{
+    uint32_t s = mg_irq_save();
+    if (h4.state != 0) {                 /* hci_h4.c: 0 = HCI_H4_SM_W4_PKT_TYPE; a buffer exists only in W4_PAYLOAD */
+        if (h4.pkt_type == HCI_H4_CMD && h4.buf) {
+            ble_transport_free(h4.buf);
+        } else if (h4.pkt_type == HCI_H4_ACL && h4.om) {
+            os_mbuf_free_chain(h4.om);
+        }
+        hci_h4_sm_init(&h4, &hci_h4_allocs_from_hs, frame_cb);
+    }
+    mg_irq_restore(s);
+}
+
+/* LL task context (a callout on the LL event queue): ble_ll_reset may only run there. */
+static void silence_poll(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (host_dirty && (uint32_t)(os_cputime_get32() - host_last) >= MG_HCI_HOST_SILENCE_US) {
+        host_dirty = 0;
+        silence_resets++;
+        h4_resync();
+        ble_ll_reset();
+    }
+    ble_npl_callout_reset(&silence_co, MG_HCI_SILENCE_POLL_US);
 }
 
 void ble_transport_hs_init(void)
@@ -200,4 +280,8 @@ void ble_transport_hs_init(void)
     (void)rc;
     hci_h4_sm_init(&h4, &hci_h4_allocs_from_hs, frame_cb);
     mg_wr(MG_IRQ_EN, mg_rd(MG_IRQ_EN) | MG_IRQ_MBOX_RX);
+    if (MG_HCI_HOST_SILENCE_US) {
+        ble_npl_callout_init(&silence_co, &g_ble_ll_data.ll_evq, silence_poll, NULL);
+        ble_npl_callout_reset(&silence_co, MG_HCI_SILENCE_POLL_US);
+    }
 }

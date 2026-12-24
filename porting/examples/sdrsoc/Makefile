@@ -5,6 +5,7 @@
 #   make test     CCM cross-check against the `cryptography` package, software and AES-block (modelled) paths
 #   make smoke    HCI smoke test of the native build (needs `make native` and the `cryptography` package), and LL
 #                 privacy against injected advertising PDUs (test/privacy_smoke.py)
+#   make silence-smoke  the 30 s host-silence timer (hci_mbox.c) on a 2 s native build
 #   make rpa-bench  the resolving list on RV32IM (tools/rv32sim.py): checks and cycles per PDU (needs `make rv32`)
 #   make txpwr-test  unit test of the per-connection transmit power policy (ble_phy.c with the LL stubbed)
 #   make enc-test  unit test of the driver's link-layer encryption (CCM in ble_phy_tx / rx_end, MIC failures, T_IFS timing)
@@ -12,11 +13,14 @@
 #                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble)
 # CFG: the syscfg overrides (default cfg/syscfg.yml); another file gives a variant build, e.g. for footprints
 # NET_DEFS: e.g. -DMG_NET_RA_PERIOD_US=5000 for a short-period RA build (simulation; src/mg_net.c)
+# HCI_DEFS: e.g. -DMG_HCI_HOST_SILENCE_US=2000000 for a 2 s host-silence timer (tests; 0 = off; hci_mbox.c)
+# MG_FW_GIT: the tree's git describe, built into the firmware's id (vendor command 0xFFF3, hci_mbox.c)
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
 #   PUBLIC_ADDR  public BD_ADDR at boot, a 48-bit number, e.g. 0x02AABBCCDDEE (default none: the host sets one with
 #                vendor command 0xFFF0, hci_mbox.c)
 #   NET_MAC      the SoC's Ethernet address, six bytes, e.g. 0x02,0x00,0x00,0x00,0x00,0x01 (src/mg_net.c)
 #   NET_ULA      the /64 ULA prefix the RA sender advertises, eight bytes, e.g. 0xfd,0x12,0x34,0x56,0x78,0x9a,0,0
+#   FW_TAG       the name at the start of the firmware's build id (default sdrsoc-ll)
 # NIMBLE is the root of this mynewt-nimble tree. Build products go to OUT; delete it by hand to start over.
 # EX = this example's directory, from the Makefile's own path, so `make -f <path>/Makefile` works from anywhere.
 EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -44,16 +48,18 @@ OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $
 INC = -I$(EX)/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
 	-I$(NIMBLE)/nimble/transport/common/hci_h4/include -I$(NIMBLE)/porting/nimble/include
+MG_FW_GIT     ?= $(shell git -C $(NIMBLE) describe --always --dirty 2>/dev/null || echo nogit)
 ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLIC_ADDR))
 ID_DEFS       += $(if $(NET_MAC),-DMG_NET_MAC='$(NET_MAC)')
 ID_DEFS       += $(if $(NET_ULA),-DMG_NET_ULA_PREFIX='$(NET_ULA)')
-CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+ID_DEFS       += $(if $(FW_TAG),-DMG_FW_TAG='"$(FW_TAG)"')
+CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke txpwr-test enc-test rpa-bench air-test check-nimble
+.PHONY: native rv32 test smoke silence-smoke txpwr-test enc-test rpa-bench air-test check-nimble
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -113,6 +119,11 @@ smoke:
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll
 	$(PYTHON) -I $(EX)/test/hci_smoke.py $(OUT)/native/sdrsoc-ll --no-txscale
 	$(PYTHON) -I $(EX)/test/privacy_smoke.py $(OUT)/native/sdrsoc-ll
+
+# the host-silence timer (hci_mbox.c) on a native build with a 2 s period, in its own OUT subdirectory
+silence-smoke: check-nimble
+	$(MAKE) --no-print-directory -f $(EX)/Makefile native OUT=$(OUT)/silence2s HCI_DEFS=-DMG_HCI_HOST_SILENCE_US=2000000
+	$(PYTHON) -I $(EX)/test/hci_silence_smoke.py $(OUT)/silence2s/native/sdrsoc-ll 2.0
 
 rpa-bench:
 	$(PYTHON) -I $(EX)/test/rpa_bench.py $(OUT)

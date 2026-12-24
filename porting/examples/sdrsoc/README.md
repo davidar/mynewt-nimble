@@ -14,7 +14,7 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 |---|---|
 | `nimble/drivers/sdrsoc/` | the PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `pkg.yml`, `syscfg.yml` (`MG_AES_HW`) |
 | `porting/npl/bare/` | a single-thread, interrupt-driven NPL with no RTOS; its README says what it does and does not provide |
-| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), plus the vendor commands 0xFFF0-0xFFF2 |
+| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF3 and the host-silence timer |
 | `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
 No NimBLE file outside these directories is modified. The port was written against commit
@@ -36,7 +36,6 @@ tests check this header against the gateware's register table, so change the two
 | transmit results | 0x5000-0x5004 | the timed transmitter's outcome per frame (sent, late, preempted, ...) |
 | RNG | 0x6000 | random bytes |
 | AES-128 | 0x7000-0x703C | one-block AES-128 encryption: 15 clocks per key expansion, 53 per block |
-| network frames | 0x8000-0x8024 | optional: Ethernet frames to and from the board's USB network interface |
 | network frames | 0x8000-0x8024 | optional: Ethernet frames to and from the board's USB network interface |
 
 Interrupts on the external line, bit by bit:
@@ -356,7 +355,17 @@ Board identity is a set of build options, all empty by default so the tree carri
 ```
 make rv32 PUBLIC_ADDR=0x02AABBCCDDEE                  # public BD_ADDR at boot (else the host sets it with 0xFFF0)
 make rv32 NET_MAC=0x02,0,0,0,0,1 NET_ULA=0xfd,0x12,0x34,0x56,0x78,0x9a,0,0   # the network page's addresses
+make rv32 FW_TAG=myboard-ll                           # the name at the start of the 0xFFF3 build id
 ```
+
+## Host-silence timer
+
+When the host stack talks to the controller over a network link, a host process that dies sends no HCI Reset,
+and the controller would go on advertising or holding connections for nobody. `hci_mbox.c` therefore resets the
+link layer, exactly as HCI Reset does, once no host packet has arrived for `MG_HCI_HOST_SILENCE_US` (30 s) after
+one did. No event goes to the host. A live host keeps the timer fed with a harmless periodic command. Vendor
+command 0xFFF3 returns the timer period, the resets it made, the host packets since boot and the build id.
+`make silence-smoke` checks it on a native build with a 2 s period.
 
 ## Network page
 
