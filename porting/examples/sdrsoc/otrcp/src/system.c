@@ -94,6 +94,7 @@ static void timers_init(void);
 #ifdef MG_NATIVE
 #include <stdio.h>
 #include <stdlib.h>
+#include "sdrsoc/rxcal.h"
 static void stats_at_exit(void)
 {
     const struct otrcp_stats *c = &otrcp_stats;
@@ -105,6 +106,10 @@ static void stats_at_exit(void)
             "away %u window %u lapse %u | events %u (other %u) energy scans %u\n", c->tx, c->tx_acked, c->tx_sent, c->tx_noack,
             c->tx_caf, c->tx_guard, c->tx_lost, c->tx_refused, c->tx_stray, c->tx_claim_retry, c->tx_away, c->tx_window, c->tx_lapse,
             c->ev_words, c->ev_other, c->energy_scans);
+    fprintf(stderr, "otrcp: rx calibration: sets %u ref gain %u live gain %d delta %+.2f dB zoff %+.2f dB sensitivity %d dBm "
+            "floor %d dBm | cca code %u (%d dBm)\n", g_mg_rxcal.sets, g_mg_rxcal.ref_gain, mg_rxcal_live_gain(),
+            mg_rxcal_delta_q8() / 256.0, g_mg_rxcal.zoff_q8 / 256.0, mg_rxcal_sens_dbm(), mg_rxcal_floor_dbm(), c->cca_code,
+            c->cca_dbm);
 }
 #endif
 

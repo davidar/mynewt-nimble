@@ -14,8 +14,8 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 |---|---|
 | `nimble/drivers/sdrsoc/` | the PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `pkg.yml`, `syscfg.yml` (`MG_AES_HW`) |
 | `porting/npl/bare/` | a single-thread, interrupt-driven NPL with no RTOS; its README says what it does and does not provide |
-| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF3 and the host-silence timer |
-| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
+| `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer |
+| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
 No NimBLE file outside these directories is modified. The port was written against commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa` (NimBLE 1.11.0-rc1, Core 5.4).
@@ -398,8 +398,66 @@ carrying the ULA prefix `MG_NET_ULA_PREFIX`, answers to router solicitations, an
   peer has been resolved on air yet.
 - The RNG is a ring-oscillator TRNG with von Neumann debiasing and SP 800-90B health tests in the fabric. Its
   min-entropy is still to be measured on the board, and there is no DRBG conditioner in firmware yet.
-- RSSI is a straight-line fit of the host's calibration (see "Transmit power"); the host re-sends it per gain.
+- RSSI is a straight-line fit of the host's calibration (see "Transmit power"); the host re-sends it per gain, and
+  the receive calibration block ("Receive calibration") moves it with the gain in between. The gain motion is a
+  model (the noise figure falls about 1 dB per dB of gain), not a measurement per gain step.
 - The manufacturer ID is NimBLE's default.
+
+## Receive calibration
+
+Every RSSI the core reports, the BLE driver's and the 802.15.4 radio port's (`otrcp/`), comes from a scale built
+into the firmware for one receive gain. `src/rxcal.c` holds one block of numbers both use, so they follow the gain the
+receivers run at and the corrections the host measured (`include/sdrsoc/rxcal.h`):
+
+- `ref_gain`: the gain index (the AD9361's full-table index) at which the built-in scales and the values below hold.
+  The BLE line set with 0xFFF1 is taken as fitted at this gain.
+- the gain motion: when the receivers run at another gain, every dBm figure moves by `gain_q8 x (live - ref_gain)`,
+  clamped to `[delta_min_q8, delta_max_q8]` (dB x 256). The defaults (-1 dB per step, at most 37 dB down) follow the
+  receiver's noise figure, which falls about dB for dB as the gain rises, down to the chip's own figure. The live gain
+  is the gateware's gain register (`X_OTR_RXGAIN` on IO page 9: `[6:0]` gain, `[31]` valid), when the image has one
+  and flag `FOLLOW_HW` is set. Otherwise the live gain is unknown and nothing moves.
+- `zoff_q8` and `zch[11]`: dB added to the built-in 802.15.4 scale (channels 11-21), e.g. a measured correction.
+- `floor_dbm`, `sens_dbm`: the channel-13 noise floor and the receive sensitivity at `ref_gain`.
+
+The 802.15.4 port uses it for the frame RSSI, `otPlatRadioGetRssi`, energy scans and
+`otPlatRadioGetReceiveSensitivity` (sensitivity + motion). It also converts OpenThread's CCA energy threshold to the
+energy register's code (cfg 25) on the same scale. The threshold is clamped to 6 dB above the noise floor (the floor
+plus motion, tilted per channel like the built-in offsets): a threshold taken literally below the floor would make
+every CCA busy. The code is re-computed before a transmission when the threshold, the channel or the calibration
+changed. OpenThread's host reads the sensitivity once, when it enables the radio, so a new sensitivity reaches the
+host only after the next enable (an RCP reset or restoration). The RSSI it uses for link quality follows at once.
+
+Defaults when nothing was pushed: `ref_gain` 40, `FOLLOW_HW`, -1 dB per step, clamps -37 / +127 dB, `zoff` 0,
+floor -66 dBm, sensitivity -68 dBm. On an image without the gain register this reproduces the built-in scales exactly.
+
+**Vendor command 0xFFF4** (`nimble/transport/sdrsoc_mbox`). No parameters: read. One byte `0xFF`: back to the
+defaults. 23 bytes set the block:
+
+| bytes | field |
+|---|---|
+| 0 | flags: bit 0 `FOLLOW_HW`, the others 0 |
+| 1 | `ref_gain`, 0..127 |
+| 2..3 | `gain_q8`, int16 LE, -1024..1024 |
+| 4..5, 6..7 | `delta_min_q8` (<= 0), `delta_max_q8` (>= 0), int16 LE |
+| 8..9 | `zoff_q8`, int16 LE, -16384..16384 |
+| 10..20 | `zch`, int8 per channel 11-21, -32..32 |
+| 21, 22 | floor, sensitivity, dBm (int8, -127..0) |
+
+Anything else, or a value out of range, answers 0x12 and changes nothing. Command Complete returns 34 bytes:
+
+| bytes | field |
+|---|---|
+| 0 | version (1) |
+| 1..23 | the block as stored, in the layout above |
+| 24 | the gateware's gain register: `[7]` valid, `[6:0]` gain; 0 when the image has none |
+| 25 | the live gain in use; 0xFF = unknown (no motion) |
+| 26..27 | the motion now, dB x 256, int16 LE |
+| 28, 29 | sensitivity and channel-13 floor now, dBm (int8) |
+| 30..33 | accepted sets since boot, uint32 LE |
+
+A host sends the block whenever its own calibration or the gain changes; the gain register covers the moves in
+between. `make smoke` checks the command, `make txpwr-test` (T10) the BLE line's motion, and the native 802.15.4 model
+has `MG_Z_RXGAIN=g[,ms,g2]` to drive the gain register.
 
 ## Related projects
 
@@ -418,4 +476,5 @@ LO-away bit, a free-running 64-bit microsecond clock and a second byte mailbox f
 OpenThread only, never the core. The native build adds an 802.15.4 model (`arch/native/ieee802154_model.c`: the MAC
 behind the command words, a UDP "air" between several firmware processes, capture replay) and puts Spinel on a pty or
 on stdio, so OpenThread's POSIX host attaches with `spinel+hdlc+forkpty://`. `make otrcp-bench` measures the
-platform's cycles and interrupt-masked windows in `tools/rv32sim.py`.
+platform's cycles and interrupt-masked windows in `tools/rv32sim.py`. RSSI, energy, sensitivity and the CCA threshold
+follow the receive calibration block ("Receive calibration").

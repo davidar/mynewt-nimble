@@ -36,6 +36,7 @@
 #include "ble/mg_rpa.h"
 #include "ble/mg_phystat.h"
 #include "sdrsoc/arch.h"
+#include "sdrsoc/rxcal.h"
 #include "ble_ccm.h"
 
 /* stamp offsets: command T -> first preamble sample on air; first sample on air -> SOF stamp. The board measured
@@ -810,7 +811,9 @@ void ble_phy_isr_rx_hdr(void)
  * The calibration tilts ~9 dB across the band (its per-channel offsets), so a per-RF-channel correction in dB is added
  * (g_mg_rssi_chcorr, index = RF channel, 2402 + 2 n MHz; host-loaded with 0xFFF1's 41-byte form). The defaults are
  * the mean residual of the gain-40 calibration against the line per channel (rounded): with them every channel is
- * within 1 dB of the calibration over its unclamped codes 40.., against up to 9 dB without. */
+ * within 1 dB of the calibration over its unclamped codes 40.., against up to 9 dB without.
+ * The line holds at the receive calibration block's ref_gain (porting/examples/sdrsoc/include/sdrsoc/rxcal.h); when the
+ * gateware reports another receive gain, the block's gain motion is added (0 until the gain is known). */
 #define MG_RSSI_SLOPE_Q8_DEF 192
 #define MG_RSSI_OFFSET_Q8_DEF (-25449)
 uint16_t g_mg_rssi_slope_q8 = MG_RSSI_SLOPE_Q8_DEF;
@@ -822,7 +825,7 @@ int8_t g_mg_rssi_chcorr[MG_RSSI_NCH] = {1, 1, 1, 0, 0, 0, -1, -1, -1, -1, 0, 0, 
                                         8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
 static int8_t rssi_dbm(uint32_t code, int rf)
 {
-    int v = floor_div256((int32_t)(code & 0xFFFF) * g_mg_rssi_slope_q8 + g_mg_rssi_offset_q8 + 128);
+    int v = floor_div256((int32_t)(code & 0xFFFF) * g_mg_rssi_slope_q8 + g_mg_rssi_offset_q8 + mg_rxcal_delta_q8() + 128);
     if (rf >= 0 && rf < MG_RSSI_NCH) {
         v += g_mg_rssi_chcorr[rf];
     }

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Drive the native controller build (arch/native, simulated SoC) over H4 on stdin/stdout: the HCI commands a host
 (Bumble, BlueZ) sends to bring up a central, plus LE Encrypt checked against the `cryptography` package, then
-advertising and scanning for a moment with the PHY trace on, and the transmit power path (vendor commands 0x0002 and
-0xFFF1, the attenuation in each BLE_SET word). Run: python3 -I test/hci_smoke.py OUT/native/sdrsoc-ll [--no-txscale]
+advertising and scanning for a moment with the PHY trace on, the transmit power path (vendor commands 0x0002 and
+0xFFF1, the attenuation in each BLE_SET word), and the receive calibration block (0xFFF4). Run: python3 -I test/hci_smoke.py OUT/native/sdrsoc-ll [--no-txscale]
 (--no-txscale: the simulated SoC reports an image without the BLE TX scale; only the power checks run)"""
 import os, struct, subprocess, sys, threading, time
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -188,6 +188,32 @@ r = cmd(0x3F, VS_PHYSTAT, b"\x02"); check("phystat bad parameter refused", r[0] 
 r = cmd(0x3F, VS_PHYSTAT, b"\x01"); check("phystat read + clear", r[0] == 0 and len(r) == NPS)
 r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 29
 check("phystat cleared", v[1] == 0 and v[2] == 0 and v[7] == 0 and v[10] == 0xFFFF, str(v))
+
+# 0xFFF4: the receive calibration block (include/sdrsoc/rxcal.h). The plain native SoC has no page 9, so the gain
+# register reads 0 and the live gain is unknown (no gain motion).
+VS_RXCAL = 0x3F4
+RXCAL = "<BBBhhhh11bbbBBhbbI"    # version, the block (23 bytes), hw register, live gain, delta, sens, floor, sets: 34
+def rxcal(params=b""):
+    r = cmd(0x3F, VS_RXCAL, params)
+    return r[0], (struct.unpack(RXCAL, r[1:]) if len(r) == 1 + struct.calcsize(RXCAL) else None)
+st, v = rxcal()
+check("rxcal read: version 1, built-in defaults (follow the register, ref gain 40, -1 dB/step, floor -66, sens -68)",
+      st == 0 and v and v[0] == 1 and v[1:7] == (1, 40, -256, -37 * 256, 127 * 256, 0) and v[7:18] == (0,) * 11
+      and v[18:20] == (-66, -68), str(v))
+check("rxcal: no gain register here, live gain unknown, no motion", v and v[20] == 0 and v[21] == 0xFF and v[22] == 0
+      and v[23:25] == (-68, -66) and v[25] == 0, str(v[20:] if v else v))
+blk = struct.pack("<BBhhhh11bbb", 1, 45, -256, -32 * 256, 127 * 256, -5 * 256 + 64, *([0] * 10 + [2]), -71, -73)
+st, v = rxcal(blk)
+check("rxcal set: stored as sent, sets 1", st == 0 and v and struct.pack("<BBhhhh11bbb", *v[1:20]) == blk and v[25] == 1,
+      str(v))
+check("rxcal set: sensitivity / floor at the ref gain while the gain is unknown", v and v[23:25] == (-73, -71), str(v))
+for bad, why in ((blk[:-1], "short"), (bytes([2]) + blk[1:], "unknown flag"), (blk[:1] + bytes([128]) + blk[2:], "gain 128"),
+                 (blk[:4] + struct.pack("<h", 1) + blk[6:], "delta_min > 0"), (blk[:21] + bytes([1]) + blk[22:], "floor > 0"),
+                 (blk[:10] + bytes([33]) + blk[11:], "channel correction 33")):
+    st, v2 = rxcal(bad)
+    check("rxcal refused: %s" % why, st == 0x12 and v2 and v2[25] == 1 and struct.pack("<BBhhhh11bbb", *v2[1:20]) == blk)
+st, v = rxcal(b"\xff")
+check("rxcal back to the defaults (sets 2)", st == 0 and v and v[2] == 40 and v[6] == 0 and v[19] == -68 and v[25] == 2, str(v))
 
 open(os.environ.get("MG_TRACE_OUT", "/dev/null"), "w").write("\n".join(trace) + "\n")
 p.terminate()

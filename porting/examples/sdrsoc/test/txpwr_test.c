@@ -5,11 +5,13 @@
  * connection events would drive it: the RSSI rule with the full-scale term, and the miss rule (no penalty for an
  * isolated miss, a step per missed event from MISS_RUN in a row, full power after N in a row, decay, a reply with a bad
  * CRC not a miss, deaf channels / refused frames / peripheral latency not counted, NESN acks for the peripheral), the
- * telemetry counters (misses by cause, connection frames and their attenuation), cases T1-T9. AES / CCM
+ * telemetry counters (misses by cause, connection frames and their attenuation), cases T1-T9; and the RSSI line
+ * following the receive calibration block's gain motion (sdrsoc/rxcal.h, vendor command 0xFFF4), T10. AES / CCM
  * are the real sources, never called. Build and run: make txpwr-test OUT=<dir> (native syscfg). */
 #include <stdio.h>
 #include <stdlib.h>
 #include "../../../../nimble/drivers/sdrsoc/src/ble_phy.c"
+#include "otrcp_regs.h"
 
 /* ---- stubs: what ble_phy.c calls outside the policy, and the state the policy reads ---- */
 static uint8_t ll_state = BLE_LL_STATE_CONNECTION;
@@ -21,6 +23,7 @@ static uint32_t rxc_status;                     /* MG_RXC_STATUS for the frame b
 static uint8_t rx_hdr_byte;                     /* its PDU header byte */
 static int rx_rssi;                             /* its RSSI, dBm */
 static int rx_code = -1;                        /* or its raw BleRx code, when >= 0 */
+static uint32_t otr_rxgain;                     /* the gateware's gain register (page 9 is present; 0 = not valid) */
 /* the BleRx code that reads dbm on the driver's current RSSI line (0.75 dB per code: every dBm in range has one) */
 static uint32_t code_for(int dbm)
 {
@@ -50,6 +53,8 @@ uint32_t mg_rd(uint32_t off)
     case MG_RXC_STATUS: return rxc_status;
     case MG_RXC_BUF: return rx_hdr_byte;        /* header, length 0 */
     case MG_RXC_RSSI: return rx_code >= 0 ? (uint32_t)rx_code : code_for(rx_rssi);
+    case MG_X_OTR_ID: return MG_OTR_ID_VALUE;
+    case MG_X_OTR_RXGAIN: return otr_rxgain;
     default: return 0;
     }
 }
@@ -825,6 +830,35 @@ int main(void)
     new_conn(&sm2);
     events(&sm2, ACK, -30, 100);
     CHECK(event(&sm2, ACK, -30) == 0, "no scale -> %d", g_mg_txpwr.last_att);
+    /* ---- T10: the RSSI line follows the receive gain (sdrsoc/rxcal.h): the line holds at ref_gain 40 ---- */
+    {
+        uint8_t blk[MG_RXCAL_SET_LEN], r[MG_RXCAL_REPLY_LEN], rn;
+        int base = rssi_dbm(64, 13);
+        CHECK(base == -51, "register not valid: no motion -> %d", base);
+        otr_rxgain = MG_OTR_RXGAIN_VALID | 45;
+        CHECK(rssi_dbm(64, 13) == base - 5 && mg_rxcal_delta_q8() == -5 * 256, "gain 45: 5 dB weaker -> %d",
+              rssi_dbm(64, 13));
+        otr_rxgain = MG_OTR_RXGAIN_VALID | 35;
+        CHECK(rssi_dbm(64, 13) == base + 5, "gain 35: 5 dB stronger -> %d", rssi_dbm(64, 13));
+        otr_rxgain = MG_OTR_RXGAIN_VALID | 127;
+        CHECK(rssi_dbm(64, 13) == base - 37, "gain 127: the motion clamps at -37 dB -> %d", rssi_dbm(64, 13));
+        /* the host re-fitted the line at gain 45 and says so (ref_gain 45): no motion at 45, -1 dB per step from there */
+        mg_rxcal_vs_cmd(NULL, 0, r, &rn);
+        memcpy(blk, r + 1, sizeof(blk));
+        blk[1] = 45;
+        otr_rxgain = MG_OTR_RXGAIN_VALID | 45;
+        CHECK(mg_rxcal_vs_cmd(blk, sizeof(blk), r, &rn) == 0 && rn == MG_RXCAL_REPLY_LEN && r[24] == (0x80 | 45) &&
+              r[25] == 45 && r[26] == 0 && r[27] == 0, "0xFFF4 ref 45: hw %02x live %d", r[24], r[25]);
+        CHECK(rssi_dbm(64, 13) == base, "gain 45 at ref 45 -> %d", rssi_dbm(64, 13));
+        otr_rxgain = MG_OTR_RXGAIN_VALID | 47;
+        CHECK(rssi_dbm(64, 13) == base - 2, "gain 47 at ref 45 -> %d", rssi_dbm(64, 13));
+        blk[0] = 0;                             /* FOLLOW_HW off: the register is ignored */
+        CHECK(mg_rxcal_vs_cmd(blk, sizeof(blk), r, &rn) == 0 && r[25] == 0xFF && rssi_dbm(64, 13) == base,
+              "follow off -> live %d, %d dBm", r[25], rssi_dbm(64, 13));
+        uint8_t dflt = MG_RXCAL_DEFAULTS;
+        otr_rxgain = 0;
+        CHECK(mg_rxcal_vs_cmd(&dflt, 1, r, &rn) == 0 && r[2] == 40 && rssi_dbm(64, 13) == base, "defaults again");
+    }
     if (fails) {
         printf("txpwr_test: %d of %d checks failed\n", fails, checks);
         return 1;

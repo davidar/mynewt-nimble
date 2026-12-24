@@ -17,6 +17,7 @@
 #include <openthread/platform/radio.h>
 #include "hal/hal_timer.h"
 #include "sdrsoc/arch.h"
+#include "sdrsoc/rxcal.h"
 #include "otrcp.h"
 
 #define CMD_CFG 0x10u
@@ -54,6 +55,7 @@ enum { ST_ACKED, ST_NOACK, ST_CAF, ST_SENT, ST_EMPTY, ST_WATCHDOG, ST_DUTY, ST_R
 #define GO_TIMEOUT_US 50000u          /* no result this long after GO (CSMA's worst case is ~36 ms): GO dropped or result lost */
 #define ECHO_HOLD_US 20000u           /* our own frame heard back within this long after its result is dropped */
 #define RESET_SETTLE_US 5000u         /* after a chain reset, before the frame is pushed again */
+#define CCA_FLOOR_MARGIN_DB 6         /* the CCA threshold stays at least this far above the receiver's own noise floor */
 
 /* the RCP's factory EUI-64 (Spinel HWADDR; the host keys its settings file on it): a build option, eight
  * comma-separated bytes (make OTRCP_EUI64=0x02,...); the default is a locally administered placeholder */
@@ -126,18 +128,52 @@ static uint8_t ed_code(uint32_t base, uint8_t ch)
 
 static bool lo_away(void) { return (mg_rd(MG_X_OTR_LO) & MG_OTR_LO_AWAY) != 0; }
 
-/* ---- RSSI: the receiver's log code to dBm (the host calibration: per-channel offsets at gain 40, NF 42 dB)  */
+/* ---- RSSI: the receiver's log code to dBm ---------------------------------------------------------------------------
+ * Built-in scale: the host-side calibration at receive gain 40 (per-channel offsets, effective noise figure 42 dB).
+ * The receive calibration block (sdrsoc/rxcal.h) moves it: its zoff + the channel's zch + the gain motion since its
+ * ref_gain (mg_rxcal_z_q8). Codes below 16 are the receiver's linear value, above that 8 codes per octave (0.376 dB). */
 static const int16_t off100[N_SLOTS] = {-10300, -10390, -10430, -10430, -10400, -10330, -10230, -10080, -9910,
                                         -9760, -9500};
 static const int16_t low100[16] = {1505, 1982, 2204, 2350, 2459, 2547, 2619, 2681, 2736, 2784, 2827, 2867, 2903,
                                    2937, 2968, 2997};
-static int8_t code_dbm(uint32_t code, uint8_t ch)
+static unsigned ch_index(uint8_t ch) { return (unsigned)((ch >= CH_FIRST && ch <= CH_LAST ? ch : 13) - CH_FIRST); }
+static int8_t code_dbm_z(uint32_t code, uint8_t ch, int32_t z_q8)
 {
     code &= 0xFF;
     int32_t l100 = code < 16 ? low100[code] : (int32_t)(376 * code / 10 + 2448);
-    int32_t d = (l100 + off100[(ch >= CH_FIRST && ch <= CH_LAST ? ch : 13) - CH_FIRST] - 2448 + 3400);
+    int32_t d = l100 + off100[ch_index(ch)] - 2448 + 3400 + z_q8 * 100 / 256;
     d = d >= 0 ? (d + 50) / 100 : -((-d + 50) / 100);
     return (int8_t)(d < -127 ? -127 : d > 0 ? 0 : d);
+}
+static int8_t code_dbm(uint32_t code, uint8_t ch) { return code_dbm_z(code, ch, mg_rxcal_z_q8(ch)); }
+
+/* ---- CCA threshold (cfg 25): OpenThread's dBm on the energy register's scale, which is the frame RSSI's ---------------
+ * The gateware's energy CCA is busy while the slot's energy code exceeds cfg 25. The threshold converts at the current
+ * calibration and channel, clamped to CCA_FLOOR_MARGIN_DB above the noise floor (the block's channel-13 floor at the
+ * live gain, tilted per channel like the built-in offsets): taken literally, a threshold under the floor makes every
+ * CCA busy. Re-done before each transmission when any input changed. */
+static struct { int16_t target; uint8_t ch; int32_t z_q8; bool valid; } cca_last;
+static void cca_apply(uint8_t ch)
+{
+    int32_t z = mg_rxcal_z_q8(ch);
+    int32_t floor100 = 100 * (int32_t)g_mg_rxcal.floor_dbm + mg_rxcal_delta_q8() * 100 / 256 + off100[ch_index(ch)] -
+                       off100[13 - CH_FIRST];
+    int32_t low = (floor100 + 100 * CCA_FLOOR_MARGIN_DB + (floor100 >= 0 ? 50 : -50)) / 100;
+    int16_t target = (int16_t)(cca_thresh > low ? cca_thresh : low);
+    if (cca_last.valid && cca_last.target == target && cca_last.ch == ch && cca_last.z_q8 == z) {
+        return;
+    }
+    unsigned c = 0;
+    while (c < 255 && code_dbm_z(c, ch, z) < target) {
+        c++;
+    }
+    cca_last.target = target;
+    cca_last.ch = ch;
+    cca_last.z_q8 = z;
+    cca_last.valid = true;
+    otrcp_stats.cca_code = (uint8_t)c;
+    otrcp_stats.cca_dbm = (int8_t)target;
+    cfg(CFG_CCA_THRESH, (uint8_t)c);
 }
 
 /* ---- init / reset -------------------------------------------------------------------------------------------------- */
@@ -158,6 +194,7 @@ void otrcp_radio_init(void)
     short_addr = 0xFFFE;
     n_short = n_ext = 0;
     tx_state = TX_IDLE;
+    cca_last.valid = false;
     ed_on = false;
     hal_timer_set_cb(0, &tx_timer, tx_timer_cb, NULL);
     hal_timer_set_cb(0, &ed_timer, ed_timer_cb, NULL);
@@ -429,13 +466,13 @@ otError otPlatRadioGetCcaEnergyDetectThreshold(otInstance *aInstance, int8_t *aT
 otError otPlatRadioSetCcaEnergyDetectThreshold(otInstance *aInstance, int8_t aThreshold)
 {
     (void)aInstance;
-    cca_thresh = aThreshold;                  /* stored; cfg 25 stays at the gateware default until the CCA is calibrated */
+    cca_thresh = aThreshold;                  /* cfg 25 follows at the next transmission (cca_apply) */
     return OT_ERROR_NONE;
 }
 int8_t otPlatRadioGetReceiveSensitivity(otInstance *aInstance)
 {
     (void)aInstance;
-    return -68;                               /* ch13 floor at gain 40 (-66) minus 2 dB */
+    return (int8_t)mg_rxcal_sens_dbm();       /* the calibration block's, at the live gain (built-in: -68 dBm at gain 40) */
 }
 int8_t otPlatRadioGetRssi(otInstance *aInstance)
 {
@@ -486,6 +523,7 @@ static void push_and_go(bool clear)
         cmd((CMD_TX_RESET << 24) | TXR_CLEAR); /* never leave stale bytes in front of a frame */
     }
     cfg_mac(f->mInfo.mTxInfo.mCsmaCaEnabled);
+    cca_apply(f->mChannel);
     if (f->mInfo.mTxInfo.mCsmaCaEnabled) {
         cfg(CFG_MAX_BACKOFFS, f->mInfo.mTxInfo.mMaxCsmaBackoffs > 31 ? 31 : f->mInfo.mTxInfo.mMaxCsmaBackoffs);
     }

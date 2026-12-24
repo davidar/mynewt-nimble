@@ -29,6 +29,7 @@
 #define MG_X_OTR_TX_OWN              0x000090C0u
 #define MG_X_OTR_TX_REFUSED          0x000090C4u
 #define MG_X_OTR_LO                  0x00009100u
+#define MG_X_OTR_RXGAIN              0x00009120u
 #define MG_X_SMBX_RX                 0x00009200u
 #define MG_X_SMBX_RX_LEVEL           0x00009204u
 #define MG_X_SMBX_TX                 0x00009208u
@@ -86,4 +87,6 @@
 #define MG_OTR_CAP_SMBX              0x00000020u
 #define MG_OTR_CAP_GUARD             0x00000040u
 #define MG_OTR_CAP_ZTHREAD           0x00000080u
+#define MG_OTR_RXGAIN_MASK           0x0000007Fu
+#define MG_OTR_RXGAIN_VALID          0x80000000u
 #endif

@@ -19,6 +19,8 @@
  *   MG_Z_LOAWAY_MS=a,b   the LO is away from a to b ms after start (IRQ 20 at both edges).
  *   MG_Z_CLAIM_REFUSE=n  the first n TX-buffer claims are refused (the host was using it).
  *   MG_Z_DROP_RESULT=k   drop every k-th source-60 result (the firmware's lost-result path).
+ *   MG_Z_RXGAIN=g[,ms,g2] the gateware's receive gain register (X_OTR_RXGAIN) reads valid with gain index g, and g2
+ *                        from ms after start (a gain change while running); unset: the register reads 0 (no snoop).
  * Spinel: MG_SPINEL=stdio puts the Spinel mailbox on stdin/stdout (for OpenThread's spinel+hdlc+forkpty:// URL;
  * the HCI mailbox then has no host and stderr should be redirected with MG_LOG=file); otherwise the mailbox is a pty
  * whose slave path is printed on stderr and, with MG_SPINEL_PTY=path, made a symlink there. */
@@ -51,6 +53,8 @@
 #define CLK_OFFSET 0xFFF00000ull         /* the free clock starts just below a 32-bit wrap: the wrap is exercised */
 
 static int trace;
+static int rxgain = -1, rxgain2 = -1;    /* MG_Z_RXGAIN */
+static unsigned long long rxgain_ms;
 static uint8_t cfg[32];
 static uint16_t slots_on = 0x7FF;
 
@@ -562,6 +566,10 @@ uint32_t z_rd(uint32_t off, uint64_t smp)
     case MG_X_OTR_TX_OWN: return (owned ? MG_OTR_OWN_OWNED : 0) | (claim_refused_last ? MG_OTR_OWN_REFUSED : 0) |
                                  (tx.st || txn ? MG_OTR_OWN_BUSY : 0) | (lapses & 0xFF) << 8;
     case MG_X_OTR_TX_REFUSED: return (refused_host & 0xFFFF) | refused_core << 16;
+    case MG_X_OTR_RXGAIN: {
+        int g = (rxgain2 >= 0 && US(smp) / 1000 >= rxgain_ms) ? rxgain2 : rxgain;
+        return g >= 0 ? MG_OTR_RXGAIN_VALID | ((uint32_t)g & MG_OTR_RXGAIN_MASK) : 0;
+    }
     case MG_X_OTR_LO: return (lo_was ? MG_OTR_LO_AWAY : 0) | (lo_sticky ? MG_OTR_LO_MOVED : 0) | (lo_was ? MG_OTR_LO_HW : 0);
     case MG_X_SMBX_RX:
         if (spt == sph) return 0;
@@ -713,6 +721,13 @@ int z_init(int tr, uint64_t smp)
         uint32_t gh[6] = {0xA1B2C3D4u, 0x00040002u, 0, 0, 65535, 195};
         pcap_out = fopen(e, "wb");
         if (pcap_out) fwrite(gh, 4, 6, pcap_out);
+    }
+    if ((e = getenv("MG_Z_RXGAIN"))) {
+        int g = -1, g2 = -1;
+        unsigned long long ms = 0;
+        if (sscanf(e, "%d,%llu,%d", &g, &ms, &g2) >= 1 && g >= 0 && g <= 127 && g2 <= 127) {
+            rxgain = g; rxgain2 = g2; rxgain_ms = ms;
+        }
     }
     if ((e = getenv("MG_Z_LOAWAY_MS"))) {
         unsigned long long a, b;

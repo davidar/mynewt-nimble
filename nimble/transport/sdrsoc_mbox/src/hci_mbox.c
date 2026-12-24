@@ -18,6 +18,7 @@
 #include "sdrsoc/arch.h"
 #include "ble/mg_txpwr.h"
 #include "ble/mg_phystat.h"
+#include "sdrsoc/rxcal.h"
 
 /* The port's vendor commands, answered here before NimBLE sees it (OGF 0x3F, OCF 0x3F0; NimBLE's own vendor commands
  * use OCF 0x001..0x0FF). MG_VS_SET_PUBLIC_ADDR: 6 parameter bytes, the public BD_ADDR little-endian as in Read
@@ -37,6 +38,10 @@ extern int ble_ll_set_public_addr(const uint8_t *addr);
  * host_pkts (u32 LE, host-to-controller packets since boot), then the build id string (ASCII, no NUL). Firmware
  * without it answers Unknown HCI Command, which is itself the answer "older than the host-silence timer". */
 #define MG_VS_BUILD 0xFFF3
+/* MG_VS_RXCAL (OCF 0x3F4): the receive calibration block shared by the BLE RSSI and the 802.15.4 radio port
+ * (porting/examples/sdrsoc/include/sdrsoc/rxcal.h, README "Receive calibration"): read, set, or back to defaults.
+ * MG_RXCAL_REPLY_LEN (34) return parameter bytes. */
+#define MG_VS_RXCAL 0xFFF4
 
 /* The firmware's identity: a tag (Makefile FW_TAG) plus the tree's git describe when the Makefile passes it. */
 #ifndef MG_FW_TAG
@@ -95,7 +100,8 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
     uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 95 */
-    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT && op != MG_VS_BUILD) {
+    _Static_assert(MG_RXCAL_REPLY_LEN <= sizeof(ret), "0xFFF4 reply longer than the reply buffer");
+    if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT && op != MG_VS_BUILD && op != MG_VS_RXCAL) {
         return 0;
     }
     uint8_t status = 0x12;
@@ -112,6 +118,8 @@ static int vendor_cmd(struct ble_hci_cmd *cmd)
         status = mg_txpwr_vs_cmd(cmd->data, cmd->length, ret, &nret);
     } else if (op == MG_VS_PHYSTAT) {
         status = mg_phystat_vs_cmd(cmd->data, cmd->length, ret, &nret);
+    } else if (op == MG_VS_RXCAL) {
+        status = mg_rxcal_vs_cmd(cmd->data, cmd->length, ret, &nret);
     } else if (cmd->length == 6) {
         int i, any = 0;
         for (i = 0; i < 6; i++) {

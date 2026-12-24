@@ -38,6 +38,8 @@ struct otrcp_stats {
         tx_away, tx_window, tx_lapse;
     uint32_t ev_words, ev_other;
     uint32_t energy_scans;
+    uint8_t cca_code;                 /* the last cfg 25 written, and the dBm it stands for (calibration applied) */
+    int8_t cca_dbm;
 };
 extern struct otrcp_stats otrcp_stats;
 #endif

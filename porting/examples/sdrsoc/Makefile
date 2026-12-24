@@ -49,9 +49,9 @@ NIMBLE_SRC := $(wildcard $(NIMBLE)/nimble/controller/src/*.c) \
 	$(NIMBLE)/nimble/transport/common/hci_h4/src/hci_h4.c \
 	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
-	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/main.c
+	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/rxcal.c $(EX)/src/main.c
 
-INC = -I$(EX)/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
+INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
 	-I$(NIMBLE)/nimble/transport/common/hci_h4/include -I$(NIMBLE)/porting/nimble/include
 MG_FW_GIT     ?= $(shell git -C $(NIMBLE) describe --always --dirty 2>/dev/null || echo nogit)
@@ -112,13 +112,14 @@ test:
 
 txpwr-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O1 -g -DMG_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) \
-	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c
+	  -o $(OUT)/txpwr_test $(EX)/test/txpwr_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
+	  $(EX)/src/rxcal.c
 	$(OUT)/txpwr_test
 
 enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O1 -g -DMG_NATIVE $(CFLAGS_COMMON) $(subst $(OUT)/$(T)/include,$(OUT)/native/include,$(INC)) -I$(EX)/arch/native \
 	  -o $(OUT)/enc_test $(EX)/test/enc_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
-	  $(EX)/arch/native/aes_model.c
+	  $(EX)/arch/native/aes_model.c $(EX)/src/rxcal.c
 	$(OUT)/enc_test
 
 smoke:
@@ -198,7 +199,7 @@ otrcp-bench: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h
 	$(RV)gcc $(subst $(RVARCH),rv32im_zicsr,$(RVFLAGS)) -DMG_OTRCP $(CFLAGS_COMMON) \
 	  $(subst $(OUT)/$(T)/include,$(OUT)/rv32-ot/include,$(INC)) $(OT_INC) -nostartfiles -Wl,--gc-sections \
 	  -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf -o $(OUT)/otrcp-bench/otrcp_bench.elf \
-	  $(EX)/arch/rv32/start.S $(EX)/test/otrcp_bench.c $(OTRCP_SRC) $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c \
+	  $(EX)/arch/rv32/start.S $(EX)/test/otrcp_bench.c $(OTRCP_SRC) $(EX)/src/rxcal.c $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c \
 	  $(NIMBLE)/porting/nimble/src/os_cputime.c $(EX)/arch/rv32/arch.c \
 	  -Wl,--start-group $(addprefix $(OUT)/otrcp-libs-rv32im/ot/,src/ncp/libopenthread-rcp.a src/core/libopenthread-radio.a \
 	  src/lib/spinel/libopenthread-spinel-rcp.a src/lib/hdlc/libopenthread-hdlc.a \
