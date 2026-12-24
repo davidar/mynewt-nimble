@@ -30,6 +30,9 @@
 #include <unistd.h>
 #include "sdrsoc/arch.h"
 #include "aes_model.h"
+#ifdef MG_OTRCP
+#include "ieee802154_model.h"
+#endif
 
 static int irq_on;                   /* mstatus.MIE */
 static int in_isr;
@@ -38,6 +41,7 @@ static uint32_t l_us, l_sub, l_now;
 static uint8_t rxq[4096]; static int rxh, rxt;
 static int stdin_eof;
 static int trace;
+static int hci_rfd = 0, hci_wfd = 1;  /* the HCI mailbox's host side; -1 = no host (Spinel on stdio) */
 
 /* radio model */
 static uint32_t rxc_ctrl, rxc_open, rxc_close, rxc_state;
@@ -76,6 +80,9 @@ static uint64_t rxc_arm_s;
 static uint8_t hci_out[4096]; static unsigned hci_out_n;
 static uint32_t air_stats[6];        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
 
+#ifndef Z_MAX_FDS
+#define Z_MAX_FDS 0
+#endif
 static uint64_t ns_now(void)
 {
     struct timespec ts;
@@ -260,6 +267,9 @@ static void radio_cmd(uint32_t w)
     if (trace) {
         fprintf(stderr, "[%10u us] cmd %08x\n", us_now(), w);
     }
+#ifdef MG_OTRCP
+    z_cmd(w, samples());
+#endif
     switch (op) {
     case MG_OP_BLE_PUSH3:
         for (int j = 0; j < 3 && push_bytes < MG_RXC_BUF_LEN; j++) pushbuf[push_bytes++] = (uint8_t)(w >> (8 * j));
@@ -365,27 +375,43 @@ static uint32_t pending(void)
     }
     if (rxh != rxt) p |= MG_IRQ_MBOX_RX;
     p |= MG_IRQ_MBOX_TX;
+#ifdef MG_OTRCP
+    p |= z_pending(samples());
+#endif
     return p;
 }
 
 static void poll_stdin(int64_t timeout_us)
 {
-    struct pollfd pfd = {0, POLLIN, 0};
+    struct pollfd pfd[1 + Z_MAX_FDS];
     struct timespec ts = {timeout_us / 1000000, (timeout_us % 1000000) * 1000};
-    if (stdin_eof) {
+    int n = 0, nz = 0;
+    if (!stdin_eof && hci_rfd >= 0) {
+        pfd[n++] = (struct pollfd){hci_rfd, POLLIN, 0};
+    }
+#ifdef MG_OTRCP
+    nz = z_pollfds(&pfd[n], Z_MAX_FDS);
+#endif
+    if (n + nz == 0) {
         if (timeout_us > 0) {
             nanosleep(&ts, NULL);
         }
         return;
     }
-    if (ppoll(&pfd, 1, &ts, NULL) > 0) {
+    if (ppoll(pfd, n + nz, &ts, NULL) <= 0) {
+        return;
+    }
+#ifdef MG_OTRCP
+    z_pollin(&pfd[n], nz, samples());
+#endif
+    if (n && (pfd[0].revents & (POLLIN | POLLHUP))) {
         uint8_t b[256];
-        ssize_t n = read(0, b, sizeof(b));
-        if (n <= 0) {
+        ssize_t k = read(hci_rfd, b, sizeof(b));
+        if (k <= 0) {
             stdin_eof = 1;
             return;
         }
-        for (ssize_t i = 0; i < n; i++) {
+        for (ssize_t i = 0; i < k; i++) {
             rxq[rxt++ & 4095] = b[i];
         }
     }
@@ -419,6 +445,9 @@ static void run_isrs(void)
 uint32_t mg_rd(uint32_t off)
 {
     if (mg_aes_owns(off)) return mg_aes_rd(off);
+#ifdef MG_OTRCP
+    if (z_owns(off)) return z_rd(off, samples());
+#endif
     switch (off) {
     case MG_IRQ_PEND: return pending();
     case MG_IRQ_EN: return irq_en;
@@ -431,7 +460,7 @@ uint32_t mg_rd(uint32_t off)
     case MG_TMR_CMP: return cmp;
     case MG_TMR_CMP_EN: return cmp_en;
     case MG_MBX_RX:
-        if (rxh == rxt && air_fd < 0) poll_stdin(0);
+        if (rxh == rxt && air_fd < 0 && !stdin_eof) poll_stdin(0);
         if (rxh != rxt) return (1u << 8) | rxq[rxh++ & 4095];
         return 0;
     case MG_MBX_RX_LEVEL: return (uint32_t)(rxt - rxh);
@@ -461,9 +490,16 @@ uint32_t mg_rd(uint32_t off)
 void mg_wr(uint32_t off, uint32_t v)
 {
     if (mg_aes_owns(off)) { mg_aes_wr(off, v); return; }
+#ifdef MG_OTRCP
+    if (z_owns(off)) { z_wr(off, v, samples()); return; }
+#endif
     switch (off) {
     case MG_IRQ_EN: irq_en = v; break;
-    case MG_IRQ_ACK: irq_latch &= ~v; break;
+    case MG_IRQ_ACK: irq_latch &= ~v;
+#ifdef MG_OTRCP
+        z_irq_ack(v);
+#endif
+        break;
     case MG_SYS_SCRATCH: scratch = v; break;
     case MG_TMR_CMP: cmp = v; break;
     case MG_TMR_CMP_EN: cmp_en = v & 1; break;
@@ -473,7 +509,7 @@ void mg_wr(uint32_t off, uint32_t v)
             hci_out[hci_out_n++] = (uint8_t)v;
         } else {
             uint8_t b = (uint8_t)v;
-            if (write(1, &b, 1) != 1) exit(3);
+            if (hci_wfd >= 0 && write(hci_wfd, &b, 1) != 1) exit(3);
         }
         break;
     case MG_X_MBX_TX_EOP: hci_flush(); break;   /* packet boundary: the byte stream on stdout is self-delimiting */
@@ -572,9 +608,19 @@ void mg_wfi(void)
         int32_t d = (int32_t)(inj_next_us - now);
         if (d < wait_us) wait_us = d < 0 ? 0 : d;
     }
+#ifdef MG_OTRCP
+    {
+        int64_t d = z_wait_us(samples());
+        if (d < wait_us) wait_us = d < 0 ? 0 : d;
+    }
+    if (pending() & irq_en & ~(MG_IRQ_MBOX_TX | Z_IRQ_ALWAYS)) {
+        return;
+    }
+#else
     if (pending() & irq_en & ~MG_IRQ_MBOX_TX) {
         return;
     }
+#endif
     poll_stdin(wait_us);
     if (stdin_eof && getenv("MG_EXIT_ON_EOF")) {
         static uint32_t eof_at;
@@ -600,6 +646,12 @@ void mg_arch_init(void)
         srand((unsigned)atoi(getenv("MG_SEED")));
     }
     inj_init();
+#ifdef MG_OTRCP
+    if (z_init(trace, samples()) == Z_SPINEL_STDIO) {
+        hci_rfd = hci_wfd = -1;              /* stdin/stdout carry Spinel: the HCI mailbox has no host */
+        stdin_eof = 1;
+    }
+#endif
     irq_on = 1;
 }
 

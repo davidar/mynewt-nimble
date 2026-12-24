@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: MIT */
+/* ot-rcp beside NimBLE on the soft core: what main.c and the trap dispatch call, and the platform's internals.
+ * Registers: otrcp_regs.h (IO page 9), a verbatim copy of the header generated from the gateware contract's table. */
+#ifndef OTRCP_H
+#define OTRCP_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "otrcp_regs.h"
+
+/* the contract numbers interrupt bits; these are the masks */
+#define OTR_IRQ_RX     (1u << MG_X_IRQ_OTR_RX)
+#define OTR_IRQ_EV     (1u << MG_X_IRQ_OTR_EV)
+#define OTR_IRQ_SRX    (1u << MG_X_IRQ_SMBX_RX)
+#define OTR_IRQ_STX    (1u << MG_X_IRQ_SMBX_TX)
+#define OTR_IRQ_LO     (1u << MG_X_IRQ_OTR_LO)
+#define OTR_IRQ_LAPSE  (1u << MG_X_IRQ_OTR_LAPSE)
+#define OTRCP_IRQ_MASK (OTR_IRQ_RX | OTR_IRQ_EV | OTR_IRQ_SRX | OTR_IRQ_STX | OTR_IRQ_LO | OTR_IRQ_LAPSE)
+
+struct otInstance;
+
+int otrcp_init(void);                 /* after NimBLE's init, before ble_ll_task; 0 = no RCP block in this SoC */
+void otrcp_isr(uint32_t pend);        /* from mg_ext_isr with MG_IRQ_PEND & MG_IRQ_EN & OTRCP_IRQ_MASK */
+
+/* internal */
+void otrcp_kick(void);                /* queue the OpenThread event (any context) */
+void otrcp_irq_enable(uint32_t bits);
+uint64_t otrcp_clk64(void);           /* the free-running microsecond radio clock (CLK_LO/HI) */
+uint32_t otrcp_clk_to_tmr(uint32_t clk_us);   /* a CLK_LO time -> MG_TMR_US (hal_timer) time */
+void otrcp_radio_init(void);
+bool otrcp_radio_isr(uint32_t pend);  /* true: OpenThread has work */
+void otrcp_radio_process(struct otInstance *aInstance);
+
+struct otrcp_stats {
+    uint32_t runs, run_max_us, resets;
+    uint32_t spinel_rx_bytes, spinel_tx_bytes, spinel_tx_chunks;
+    uint32_t rx_frames, rx_bad_crc, rx_forwarded, rx_filtered, rx_acks, rx_echo, rx_away;
+    uint32_t tx, tx_acked, tx_sent, tx_noack, tx_caf, tx_guard, tx_lost, tx_refused, tx_stray, tx_claim_retry,
+        tx_away, tx_window, tx_lapse;
+    uint32_t ev_words, ev_other;
+    uint32_t energy_scans;
+};
+extern struct otrcp_stats otrcp_stats;
+#endif

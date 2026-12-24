@@ -405,3 +405,17 @@ carrying the ULA prefix `MG_NET_ULA_PREFIX`, answers to router solicitations, an
 
 - The PHY and DSP blocks are in Amaranth HDL at <https://github.com/davidar/amaranth-sdr>.
 - The SoC, the rest of the gateware and the host software are not public yet.
+
+## OpenThread's RCP beside the controller (`otrcp/`, simulation only)
+
+`make native-otrcp` / `rv32-otrcp OT_SRC=<openthread tree>` build one firmware with NimBLE's controller and
+OpenThread's own radio co-processor (`ot-rcp`, Spinel over HDLC-lite). OpenThread runs as one event on the LL's NPL
+queue (`otrcp/src/system.c`), so every BLE interrupt pre-empts it; its interrupt handlers only latch and post. The
+platform layer (`otrcp/src/radio.c`) drives the gateware's 802.15.4 MAC with the same command words a host-side RCP
+uses and reads IO page 9 (`otrcp/include/otrcp_regs.h`, a verbatim copy of the header generated from the gateware
+contract's register table): an RX capture ring, the MAC result FIFO, energy registers, a TX-buffer owner flag, an
+LO-away bit, a free-running 64-bit microsecond clock and a second byte mailbox for Spinel. `otPlatReset` resets
+OpenThread only, never the core. The native build adds an 802.15.4 model (`arch/native/ieee802154_model.c`: the MAC
+behind the command words, a UDP "air" between several firmware processes, capture replay) and puts Spinel on a pty or
+on stdio, so OpenThread's POSIX host attaches with `spinel+hdlc+forkpty://`. `make otrcp-bench` measures the
+platform's cycles and interrupt-masked windows in `tools/rv32sim.py`.

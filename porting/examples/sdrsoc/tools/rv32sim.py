@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Minimal RV32IM instruction-set simulator for timing firmware routines (no C extension, no CSRs, no traps).
+"""Minimal RV32IM instruction-set simulator for timing firmware routines (no C extension, no traps).
 
 Loads a bare ELF linked at 0 (flat binary via objcopy + symbols via nm), calls a function with up to 8 integer
 arguments and counts what it executed: instructions, loads, stores, taken branches / jumps, mul, div. Cycle
@@ -11,6 +11,10 @@ MMIO: Sim(elf, mmio=dev) sends loads/stores at 0x8000_0000 and above to dev.rd(o
 stats) (offset from 0x8000_0000; `stats` lets a device model read the running cycle estimate) and counts them as
 io_ld / io_st, which cycles() charges IO_LD_EXTRA / IO_ST_EXTRA more than a RAM access (assumed, not measured: an
 uncached access through the SoC's one-wait-state IO decode with registered read data).
+CSRs: csrrw/csrrs/csrrc (and the immediate forms) on mstatus and mie are kept (others read 0); `wfi` is a no-op. The
+stats then also carry the longest run with mstatus.MIE clear, in cycles (`irq_off_max`, the masked window a pending
+interrupt would wait for; a call that starts with MIE set, as thread code does) and the lowest stack pointer reached
+(`sp_min`).
 """
 import subprocess
 
@@ -57,7 +61,10 @@ class Sim:
         for i, a in enumerate(args):
             x[10 + i] = a & 0xFFFFFFFF
         pc = self.sym[name]
-        st = dict(insns=0, loads=0, stores=0, taken=0, jal=0, jalr=0, mul=0, div=0, io_ld=0, io_st=0)
+        st = dict(insns=0, loads=0, stores=0, taken=0, jal=0, jalr=0, mul=0, div=0, io_ld=0, io_st=0,
+                  irq_off_max=0, irq_off_n=0, sp_min=x[2])
+        csr = self.csr = getattr(self, "csr", {0x300: 0x8, 0x304: 0})
+        off_at = None if csr[0x300] & 8 else 0
         mmio = self.mmio
         mem, ld, stv = self.mem, self.ld, self.st
         while pc != 0xFFFFFFF0:
@@ -126,10 +133,31 @@ class Sim:
                          lambda: a | b, lambda: a & b][f3]()
             elif op == 0x0F:
                 pass
+            elif op == 0x73:
+                if f3 == 0:                       # ecall/ebreak/mret/wfi: only wfi is expected, as a no-op
+                    if i != 0x10500073:
+                        raise RuntimeError(f"unsupported system insn {i:08x} at {pc:x}")
+                else:
+                    c = i >> 20
+                    old = csr.get(c, 0)
+                    v = rs1 if f3 & 4 else a         # immediate forms: the 5-bit zimm in the rs1 field
+                    new = [None, v, old | v, old & ~v][f3 & 3]
+                    if c in csr and not ((f3 & 3) in (2, 3) and rs1 == 0):
+                        csr[c] = new & 0xFFFFFFFF
+                    r = old
+                    if c == 0x300:
+                        mie = csr[0x300] & 8
+                        if not mie and off_at is None:
+                            off_at = cycles(st)
+                        elif mie and off_at is not None:
+                            st["irq_off_max"] = max(st["irq_off_max"], cycles(st) - off_at); st["irq_off_n"] += 1
+                            off_at = None
             else:
                 raise RuntimeError(f"unsupported insn {i:08x} at {pc:x}")
             if r is not None and rd:
                 x[rd] = r & 0xFFFFFFFF
+                if rd == 2 and x[2] < st["sp_min"]:
+                    st["sp_min"] = x[2]
             pc = npc
         st["ret"] = x[10]
         return st
