@@ -15,7 +15,7 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 | `nimble/drivers/sdrsoc/` | the PHY driver: `ble_phy.c` (the `controller/ble_phy.h` API on the gateware), `ble_hw.c` (AES, RNG, software filter list), `ccm_hw.c` (BLE AES-CCM on the SoC's AES block), `aes128.c` + `ble_ccm.c` (software fallback), `include/ble/xcvr.h` (scheduler constants), `pkg.yml`, `syscfg.yml` (`MG_AES_HW`) |
 | `porting/npl/bare/` | a single-thread, interrupt-driven NPL with no RTOS; its README says what it does and does not provide |
 | `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer (0xFFF5 is in `src/lonotice.c`, see "Radio-away notice") |
-| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
+| `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page; `src/net_lwip.c` + `src/mg_lwip.c` the lwIP variant, `lwip/` its options), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
 Outside these directories the port changes one thing in NimBLE itself: the opt-in `BLE_LL_EXT_SCHED_BLOCK` hook in
 the scheduler (`nimble/controller`, its own commit), which the radio-away notice uses. The port was written against commit
@@ -389,6 +389,16 @@ On a SoC built with the frame path to the board's USB network interface (`MG_X_N
 board plug and play over IPv6: router advertisements every 4 s (router lifetime 0, so never a default router)
 carrying the ULA prefix `MG_NET_ULA_PREFIX`, answers to router solicitations, and neighbour discovery and echo for
 `<prefix>::1`. It runs on the link layer's event queue with static buffers only. Without the page it stays off.
+
+`make ... LWIP=1 LWIP_SRC=<lwIP tree>` (lwIP 2.2.1, BSD-3-Clause, not vendored) builds `src/net_lwip.c` +
+`src/mg_lwip.c` instead: the same router advertisements byte for byte (lwIP has no router-side neighbour discovery,
+so that part stays ours), with lwIP answering neighbour discovery and echo for `<prefix>::1`, sending MLD reports,
+and providing UDP. IPv6 only, no TCP: about +16 KB code and +7 KB RAM. `MDNS=1` adds lwIP's mDNS / DNS-SD
+responder (`MDNS_HOST`, default `sdrsoc`; `MDNS_SERVICES`, e.g. `"_etherbone._udp:60368"`; about +14 KB code, and
+an 8 KB stack), which needs a fabric that passes UDP to ff02::fb to the core. Echo and neighbour solicitations for
+the link-local address are left to the fabric (filtered before lwIP), so nothing is answered twice.
+`make lwip-test LWIP=1 LWIP_SRC=... [MDNS=1]` runs the stack on the host against vectors built from the RFCs;
+`make lwip-bench LWIP=1 MDNS=1 LWIP_SRC=...` prints cycles and stack per path on RV32IM in the ISS.
 
 ## Limits
 

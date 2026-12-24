@@ -1,0 +1,375 @@
+/* SPDX-License-Identifier: MIT */
+/* The soft core's IPv6 presence on lwIP: the same plug and play behaviour as src/mg_net.c, with lwIP (BSD-3-Clause,
+ * https://savannah.nongnu.org/projects/lwip, an external tree: Makefile LWIP_SRC) doing the host-side protocols.
+ *
+ * Ours (lwIP has no router-side neighbour discovery):
+ *  - Router Advertisements, byte for byte as src/mg_net.c sends them: from the link-local address to ff02::1 every
+ *    MG_NET_RA_PERIOD_US, router lifetime 0, Source Link-Layer Address, Prefix Information <ula>::/64 L = A = 1,
+ *    valid 2 h, preferred 1 h; a unicast RA at once to a soliciting host address; a multicast RA within 100 ms for a
+ *    solicitation from ::, never sooner than 3 s after the previous multicast RA (RFC 4861 6.2.4-6.2.6).
+ *  - The input filter in front of lwIP: Router Solicitations come here; Router Advertisements are dropped (we are the
+ *    advertiser); echo requests to the link-local address and solicitations for it are dropped because the fabric's
+ *    responder answers those from the same frames, and a second answer must never leave.
+ * lwIP's (lwipopts.h):
+ *  - NS for <ula>::1 -> NA (S | O, Target Link-Layer Address; DAD from :: -> ff02::1 with O only), echo to <ula>::1
+ *    -> reply with hop limit 64, MLDv1 reports for the groups it joins, UDP, and with MG_NET_MDNS the mDNS / DNS-SD
+ *    responder (RFC 6762 / 6763): "<host>.local" AAAA for both addresses and one SRV / TXT / PTR set per service.
+ * No OS: everything runs from the caller's one context (netl_input / netl_poll); lwIP's timers ride netl_poll. */
+#include <stdint.h>
+#include <string.h>
+#include "lwip/init.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/timeouts.h"
+#include "lwip/ethip6.h"
+#include "lwip/ip6_addr.h"
+#include "netif/ethernet.h"
+#ifdef MG_NET_MDNS
+#include "lwip/apps/mdns.h"
+#endif
+#include "sdrsoc/net_lwip.h"
+
+#ifndef MG_NET_RA_PERIOD_US
+#define MG_NET_RA_PERIOD_US 4000000u
+#endif
+#ifndef MG_NET_RA_FIRST_US
+#define MG_NET_RA_FIRST_US 500000u
+#endif
+#ifndef MG_NET_MC_MIN_US
+#define MG_NET_MC_MIN_US 3000000u
+#endif
+#define MG_NET_RS_DELAY_US 100000u
+#define MG_NET_RETRY_US 10000u
+#define RA_VALID_S 7200u
+#define RA_PREFERRED_S 3600u
+
+struct netl_stats netl_stats;
+
+static struct netif nif;
+static uint8_t own_mac[6];
+static uint8_t ll_addr[16];
+static uint8_t ula_addr[16];
+static const uint8_t all_nodes[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+static const uint8_t mc_all_nodes[6] = {0x33, 0x33, 0, 0, 0, 1};
+
+static uint32_t ow[NETL_MAX_WORDS];     /* outgoing frame: 2 zero bytes, then the frame */
+#define OF ((uint8_t *)ow + 2)
+
+static uint32_t next_ra, last_mc, mc_at;
+static uint8_t mc_req;
+
+/* lwIP's millisecond clock from the caller's 32-bit microsecond clock (wraps every 71 min; this one does not) */
+static uint32_t clk_us, clk_ms, clk_frac;
+static void clock_at(uint32_t now)
+{
+    uint32_t d = now - clk_us;
+    clk_us = now;
+    clk_frac += d;
+    clk_ms += clk_frac / 1000u;
+    clk_frac %= 1000u;
+}
+u32_t sys_now(void) { return clk_ms; }
+
+static uint32_t rnd = 0x6d67u;
+uint32_t netl_rand(void)
+{
+    rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5;
+    return rnd;
+}
+
+static int after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+
+static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t s)
+{
+    for (; n > 1; n -= 2, p += 2) {
+        s += ((uint32_t)p[0] << 8) | p[1];
+    }
+    if (n) {
+        s += (uint32_t)p[0] << 8;
+    }
+    return s;
+}
+
+static uint16_t fold(uint32_t s)
+{
+    while (s >> 16) {
+        s = (s & 0xFFFFu) + (s >> 16);
+    }
+    return (uint16_t)s;
+}
+
+static uint32_t icmp6_sum(const uint8_t *src, const uint8_t *dst, const uint8_t *msg, uint32_t len)
+{
+    uint32_t s = sum16(src, 16, 0);
+    s = sum16(dst, 16, s);
+    s += len + 58u;
+    return sum16(msg, len, s);
+}
+
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16); put16(p + 2, v); }
+
+static int out(uint32_t len)
+{
+    ((uint8_t *)ow)[0] = 0; ((uint8_t *)ow)[1] = 0;
+    for (uint32_t k = len + 2; k & 3; k++) {
+        ((uint8_t *)ow)[k] = 0;
+    }
+    if (!netl_output(ow, len)) {
+        netl_stats.tx_busy++;
+        return 0;
+    }
+    netl_stats.tx_frames++;
+    return 1;
+}
+
+/* the RA, as src/mg_net.c's send_ra builds it */
+static int send_ra(const uint8_t *dmac, const uint8_t *dip)
+{
+    uint8_t *f = OF, *m = OF + 54;
+    memset(m, 0, 56);
+    m[0] = 134;
+    m[16] = 1; m[17] = 1;
+    memcpy(m + 18, own_mac, 6);
+    m[24] = 3; m[25] = 4;
+    m[26] = 64; m[27] = 0xC0;
+    put32(m + 28, RA_VALID_S);
+    put32(m + 32, RA_PREFERRED_S);
+    memcpy(m + 40, ula_addr, 8);
+    memcpy(f, dmac, 6);
+    memcpy(f + 6, own_mac, 6);
+    f[12] = 0x86; f[13] = 0xdd;
+    put32(f + 14, 0x60000000u);
+    put16(f + 18, 56);
+    f[20] = 58; f[21] = 255;
+    memcpy(f + 22, ll_addr, 16);
+    memcpy(f + 38, dip, 16);
+    put16(m + 2, (uint16_t)~fold(icmp6_sum(ll_addr, dip, m, 56)));
+    int ok = out(54 + 56);
+    if (ok) {
+        netl_stats.ra_sent++;
+    }
+    return ok;
+}
+
+static int is_zero16(const uint8_t *a)
+{
+    for (int i = 0; i < 16; i++) {
+        if (a[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Router Solicitation (checked: hop limit 255, checksum, code 0) */
+static void rs_input(const uint8_t *f, uint32_t plen, uint32_t now)
+{
+    const uint8_t *src = f + 22, *m = f + 54;
+    if (f[21] != 255 || plen < 8 || m[1] != 0 || fold(icmp6_sum(src, f + 38, m, plen)) != 0xFFFFu) {
+        netl_stats.rx_bad++;
+        return;
+    }
+    netl_stats.rs_seen++;
+    if (!is_zero16(src)) {
+        uint8_t dmac[6], dip[16];
+        memcpy(dmac, f + 6, 6);
+        memcpy(dip, src, 16);
+        send_ra(dmac, dip);
+    } else if (!mc_req) {
+        uint32_t t = now + MG_NET_RS_DELAY_US;
+        if (!after(t, last_mc + MG_NET_MC_MIN_US)) {
+            t = last_mc + MG_NET_MC_MIN_US;
+        }
+        mc_req = 1;
+        mc_at = t;
+    }
+}
+
+void netl_input(const uint8_t *f, uint32_t len, uint32_t now)
+{
+    clock_at(now);
+    sys_check_timeouts();           /* overdue timers first: a frame must meet the state they leave (mDNS rate limits) */
+    netl_stats.rx_frames++;
+    if (len < 54 || len > NETL_MAX_FRAME || f[12] != 0x86 || f[13] != 0xdd || (f[14] >> 4) != 6) {
+        netl_stats.rx_ignored++;
+        return;
+    }
+    uint32_t plen = ((uint32_t)f[18] << 8) | f[19];
+    if (54 + plen > len) {
+        netl_stats.rx_bad++;
+        return;
+    }
+    if (f[20] == 58 && plen >= 4) {
+        uint8_t type = f[54];
+        if (type == 133) {
+            rs_input(f, plen, now);
+            return;
+        }
+        if (type == 134 ||                                              /* RA: ours to send, not to learn */
+            (type == 128 && !memcmp(f + 38, ll_addr, 16)) ||            /* echo to the link-local: the fabric's */
+            (type == 135 && plen >= 24 && !memcmp(f + 62, ll_addr, 16))) {  /* NS for the link-local: the fabric's */
+            netl_stats.rx_fabric++;
+            return;
+        }
+    }
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
+    if (p == NULL) {
+        netl_stats.rx_bad++;
+        return;
+    }
+    pbuf_take(p, f, (u16_t)len);
+    netl_stats.rx_lwip++;
+    if (nif.input(p, &nif) != ERR_OK) {
+        pbuf_free(p);
+    }
+}
+
+static err_t linkoutput(struct netif *n, struct pbuf *p)
+{
+    (void)n;
+    if (p->tot_len > NETL_MAX_FRAME) {
+        netl_stats.tx_drop++;
+        return ERR_IF;
+    }
+    pbuf_copy_partial(p, OF, p->tot_len, 0);
+    if (!out(p->tot_len)) {
+        netl_stats.tx_drop++;
+        return ERR_IF;
+    }
+    return ERR_OK;
+}
+
+static err_t if_init(struct netif *n)
+{
+    n->name[0] = 'n'; n->name[1] = 'c';
+    n->linkoutput = linkoutput;
+    n->output_ip6 = ethip6_output;
+    n->mtu = 1500;
+    n->hwaddr_len = 6;
+    memcpy(n->hwaddr, own_mac, 6);
+    n->flags = NETIF_FLAG_ETHERNET | NETIF_FLAG_MLD6;
+    return ERR_OK;
+}
+
+#ifdef MG_NET_MDNS
+static char mdns_name[64];
+
+static void no_txt(struct mdns_service *service, void *data)
+{
+    (void)data;
+    mdns_resp_add_service_txtitem(service, "", 0);
+}
+
+/* "<service>.<_udp|_tcp>:<port> ..." -> one mDNS service each (malformed entries are skipped) */
+static void add_services(const char *s)
+{
+    while (s && *s) {
+        while (*s == ' ') {
+            s++;
+        }
+        const char *e = s;
+        while (*e && *e != ' ') {
+            e++;
+        }
+        const char *colon = memchr(s, ':', (size_t)(e - s));
+        const char *dot = colon ? memchr(s, '.', (size_t)(colon - s)) : NULL;
+        if (dot && dot > s && colon - dot == 5 && dot[1] == '_') {
+            char svc[32];
+            uint32_t port = 0;
+            size_t n = (size_t)(dot - s);
+            for (const char *q = colon + 1; q < e && *q >= '0' && *q <= '9'; q++) {
+                port = port * 10u + (uint32_t)(*q - '0');
+            }
+            if (n < sizeof(svc) && port && port < 65536u) {
+                memcpy(svc, s, n);
+                svc[n] = 0;
+                enum mdns_sd_proto proto = !memcmp(dot + 1, "_tcp", 4) ? DNSSD_PROTO_TCP : DNSSD_PROTO_UDP;
+                mdns_resp_add_service(&nif, mdns_name, svc, proto, (u16_t)port, no_txt, NULL);
+            }
+        }
+        s = e;
+    }
+}
+#endif
+
+void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host, const char *mdns_services,
+               uint32_t now)
+{
+    memcpy(own_mac, mac, 6);
+    memset(ll_addr, 0, 16);
+    ll_addr[0] = 0xfe; ll_addr[1] = 0x80;
+    memcpy(ll_addr + 8, mac, 3);
+    ll_addr[8] ^= 0x02;
+    ll_addr[11] = 0xff;
+    ll_addr[12] = 0xfe;
+    memcpy(ll_addr + 13, mac + 3, 3);
+    memset(ula_addr, 0, 16);
+    memcpy(ula_addr, ula, 8);
+    ula_addr[15] = 1;
+    rnd ^= ((uint32_t)mac[3] << 16) | ((uint32_t)mac[4] << 8) | mac[5];
+    clk_us = now; clk_ms = 0; clk_frac = 0;
+    next_ra = now + MG_NET_RA_FIRST_US;
+    last_mc = now - MG_NET_MC_MIN_US;
+    mc_req = 0;
+
+    lwip_init();
+    netif_add_noaddr(&nif, NULL, if_init, ethernet_input);
+    /* both addresses straight to preferred (this build does no DAD: the fabric's MAC and the ULA are fixed by the
+     * build): set while invalid, then preferred, so no tentative phase whose MLD reports would leave from ::
+     * (RFC 3590) and the reports for the solicited-node groups leave from the link-local address */
+    ip6_addr_t a;
+    memcpy(&a.addr, ll_addr, 16);
+    ip6_addr_assign_zone(&a, IP6_UNICAST, &nif);
+    netif_ip6_addr_set(&nif, 0, &a);
+    memcpy(&a.addr, ula_addr, 16);
+    ip6_addr_clear_zone(&a);
+    netif_ip6_addr_set(&nif, 1, &a);
+    netif_ip6_addr_set_state(&nif, 0, IP6_ADDR_PREFERRED);
+    netif_ip6_addr_set_state(&nif, 1, IP6_ADDR_PREFERRED);
+    netif_set_default(&nif);
+    netif_set_up(&nif);
+    netif_set_link_up(&nif);
+#ifdef MG_NET_MDNS
+    if (mdns_host && *mdns_host) {
+        size_t n = strlen(mdns_host);
+        if (n >= sizeof(mdns_name)) {
+            n = sizeof(mdns_name) - 1;
+        }
+        memcpy(mdns_name, mdns_host, n);
+        mdns_name[n] = 0;
+        mdns_resp_init();
+        mdns_resp_add_netif(&nif, mdns_name);
+        add_services(mdns_services);
+        mdns_resp_announce(&nif);
+    }
+#else
+    (void)mdns_host; (void)mdns_services;
+#endif
+}
+
+uint32_t netl_poll(uint32_t now)
+{
+    clock_at(now);
+    if (after(now, next_ra) || (mc_req && after(now, mc_at))) {
+        if (send_ra(mc_all_nodes, all_nodes)) {
+            last_mc = now;
+            next_ra = now + MG_NET_RA_PERIOD_US;
+            mc_req = 0;
+        } else {
+            next_ra = now + MG_NET_RETRY_US;
+        }
+    }
+    sys_check_timeouts();
+    uint32_t t = next_ra;
+    if (mc_req && after(t, mc_at)) {
+        t = mc_at;
+    }
+    int32_t d = (int32_t)(t - now);
+    uint32_t wait = d > 0 ? (uint32_t)d : 1u;
+    u32_t lw = sys_timeouts_sleeptime();
+    if (lw != SYS_TIMEOUTS_SLEEPTIME_INFINITE && lw < 1000u && lw * 1000u < wait) {
+        wait = lw ? lw * 1000u : 1000u;
+    }
+    return wait > 1000000u ? 1000000u : wait;
+}

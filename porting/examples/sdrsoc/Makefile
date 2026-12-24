@@ -29,6 +29,11 @@
 #   NET_MAC      the SoC's Ethernet address, six bytes, e.g. 0x02,0x00,0x00,0x00,0x00,0x01 (src/mg_net.c)
 #   NET_ULA      the /64 ULA prefix the RA sender advertises, eight bytes, e.g. 0xfd,0x12,0x34,0x56,0x78,0x9a,0,0
 #   FW_TAG       the name at the start of the firmware's build id (default sdrsoc-ll)
+# LWIP=1: the network presence on lwIP (src/net_lwip.c + src/mg_lwip.c in place of src/mg_net.c; RA content unchanged,
+#   lwIP answers NS / echo for the ULA address, MLD, UDP). Needs LWIP_SRC=<lwIP tree> (tested at STABLE-2_2_1_RELEASE;
+#   BSD-3-Clause, not vendored). MDNS=1 (with LWIP=1) adds lwIP's mDNS / DNS-SD responder: MDNS_HOST the host name
+#   (default sdrsoc), MDNS_SERVICES "<service>.<_udp|_tcp>:<port> ..." (default none). The fabric must pass UDP 5353 to
+#   ff02::fb to the core for queries to arrive (SocFrames' mDNS option). Default LWIP=0: today's firmware, unchanged.
 # NIMBLE is the root of this mynewt-nimble tree. Build products go to OUT; delete it by hand to start over.
 # EX = this example's directory, from the Makefile's own path, so `make -f <path>/Makefile` works from anywhere.
 EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -50,9 +55,29 @@ NIMBLE_SRC := $(wildcard $(NIMBLE)/nimble/controller/src/*.c) \
 	$(NIMBLE)/nimble/transport/src/transport.c \
 	$(NIMBLE)/nimble/transport/common/hci_h4/src/hci_h4.c \
 	$(addprefix $(NIMBLE)/porting/nimble/src/,endian.c mem.c os_mbuf.c os_mempool.c os_msys.c os_cputime.c)
+LWIP          ?= 0
+MDNS          ?= 0
+LWIP_SRC      ?=
+ifeq ($(LWIP),1)
+NET_SRC       := $(EX)/src/mg_lwip.c $(EX)/src/net_lwip.c
+LWIP_CSRC     := $(addprefix core/,init.c def.c mem.c memp.c netif.c pbuf.c timeouts.c udp.c inet_chksum.c ip.c) \
+	$(addprefix core/ipv6/,ethip6.c icmp6.c inet6.c ip6.c ip6_addr.c mld6.c nd6.c) netif/ethernet.c \
+	$(if $(filter 1,$(MDNS)),apps/mdns/mdns.c apps/mdns/mdns_domain.c apps/mdns/mdns_out.c)
+LWIP_INC      := -I$(EX)/lwip -I$(LWIP_SRC)/src/include
+LWIP_DEFS     := $(if $(filter 1,$(MDNS)),-DMG_NET_MDNS $(if $(MDNS_HOST),-DMG_MDNS_HOST='"$(MDNS_HOST)"') \
+	$(if $(MDNS_SERVICES),-DMG_MDNS_SERVICES='"$(MDNS_SERVICES)"'))
+else
+NET_SRC       := $(EX)/src/mg_net.c
+endif
+# the mDNS responder's deepest path (a probe tiebreak inside response handling) needs ~3.5 KB of stack on its own
+comma         := ,
+STACK_BYTES   ?= $(if $(filter 1,$(MDNS)),8192)
+LDSTACK        = $(if $(STACK_BYTES),-Wl$(comma)--defsym=MG_STACK_SIZE=$(STACK_BYTES))
+LWIP_OBJ       = $(patsubst %.c,$(OUT)/$(1)/obj/lwip/%.o,$(LWIP_CSRC))
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
-	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(EX)/src/mg_net.c $(EX)/src/rxcal.c \
+	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(NET_SRC) $(EX)/src/rxcal.c \
 	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c
+
 
 INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
 	-I$(NIMBLE)/nimble/controller/include -I$(NIMBLE)/nimble/transport/include \
@@ -62,13 +87,13 @@ ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLI
 ID_DEFS       += $(if $(NET_MAC),-DMG_NET_MAC='$(NET_MAC)')
 ID_DEFS       += $(if $(NET_ULA),-DMG_NET_ULA_PREFIX='$(NET_ULA)')
 ID_DEFS       += $(if $(FW_TAG),-DMG_FW_TAG='"$(FW_TAG)"')
-CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
+.PHONY: lwip-host lwip-test lwip-bench native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -87,7 +112,10 @@ native: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c))
 $(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) $(INC) -c $< -o $@
-$(OUT)/native/sdrsoc-ll: $(NATIVE_OBJ)
+$(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) -Wno-format -c $< -o $@
+$(OUT)/native/sdrsoc-ll: $(NATIVE_OBJ) $(call LWIP_OBJ,native)
 	gcc -o $@ $^
 
 # ---- rv32 ----------------------------------------------------------------------------------------------------
@@ -98,16 +126,43 @@ RVFLAGS  = -march=$(RVARCH) -mabi=ilp32 -Os -ffunction-sections -fdata-sections 
 rv32: check-nimble $(OUT)/rv32/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/rv32/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32 $(OUT)/rv32/sdrsoc-ll.elf
-RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o
+RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o \
+	$(call LWIP_OBJ,rv32)
+$(OUT)/rv32/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+	@mkdir -p $(dir $@)
+	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) -c $< -o $@
 $(OUT)/rv32/obj/%.o: %.c $(OUT)/rv32/include/syscfg/syscfg.h
 	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) $(INC) -c $< -o $@
 $(OUT)/rv32/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
 $(OUT)/rv32/sdrsoc-ll.elf: $(RV_OBJ) $(EX)/arch/rv32/soc.ld
 	$(RV)gcc -march=rv32im -mabi=ilp32 -specs=picolibc.specs -nostartfiles -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld \
-	  -Wl,--defsym=vfprintf=__i_vfprintf -Wl,-Map,$(OUT)/rv32/sdrsoc-ll.map -o $@ $(RV_OBJ) -lc -lgcc
+	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) -Wl,-Map,$(OUT)/rv32/sdrsoc-ll.map -o $@ $(RV_OBJ) -lc -lgcc
 	$(RV)size $@
 	$(RV)objcopy -O binary $@ $(OUT)/rv32/sdrsoc-ll.bin
+
+$(if $(filter 1,$(LWIP)),$(if $(LWIP_SRC),,$(error LWIP=1 needs LWIP_SRC=<lwIP tree>)))
+
+# net_lwip.c alone on the host (test/lwip_host.c), and its vectors (test/lwip_test.py); LWIP=1 LWIP_SRC=... [MDNS=1]
+lwip-host:
+	@test -n "$(LWIP_SRC)" -a "$(LWIP)" = 1 || { echo "lwip-host needs LWIP=1 LWIP_SRC=<lwIP tree>"; exit 1; }
+	$(MAKE) --no-print-directory -f $(EX)/Makefile T=lwip-host $(OUT)/lwip-host/lwip_host
+$(OUT)/lwip-host/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+	@mkdir -p $(dir $@)
+	gcc -O1 -g -DMG_NATIVE $(LWIP_INC) $(LWIP_DEFS) -c $< -o $@
+$(OUT)/lwip-host/lwip_host: $(EX)/test/lwip_host.c $(EX)/src/net_lwip.c $(call LWIP_OBJ,lwip-host)
+	gcc -O1 -g -Wall -DMG_NATIVE $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) -I$(EX)/include -o $@ $^
+# cycles and stack per path on RV32IM in the ISS (test/lwip_bench.py); LWIP=1 MDNS=1 LWIP_SRC=...
+lwip-bench:
+	@test -n "$(LWIP_SRC)" -a "$(LWIP)" = 1 -a "$(MDNS)" = 1 || { echo "lwip-bench needs LWIP=1 MDNS=1 LWIP_SRC=..."; exit 1; }
+	@mkdir -p $(OUT)/lwip-bench
+	$(RV)gcc $(subst $(RVARCH),rv32im_zicsr,$(RVFLAGS)) -I$(EX)/include $(LWIP_INC) $(LWIP_DEFS) -nostartfiles \
+	  -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf -o $(OUT)/lwip-bench/lwip_bench.elf \
+	  $(EX)/arch/rv32/start.S $(EX)/test/lwip_bench.c $(EX)/src/net_lwip.c $(addprefix $(LWIP_SRC)/src/,$(LWIP_CSRC)) -lc -lgcc
+	$(PYTHON) -I $(EX)/test/lwip_bench.py $(OUT)/lwip-bench/lwip_bench.elf
+
+lwip-test: lwip-host
+	$(PYTHON) -I $(EX)/test/lwip_test.py $(OUT)/lwip-host/lwip_host $(if $(filter 1,$(MDNS)),--mdns)
 
 test:
 	$(PYTHON) -I $(EX)/test/test_ccm.py sw
@@ -189,14 +244,17 @@ rv32-otrcp: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/rv32-ot/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32-ot $(OUT)/rv32-ot/nimble-otrcp.elf
 RV_OT_OBJ = $(patsubst %.c,$(OUT)/rv32-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) arch/rv32/arch.c)) \
-	$(OUT)/rv32-ot/obj/start.o
+	$(OUT)/rv32-ot/obj/start.o $(call LWIP_OBJ,rv32-ot)
+$(OUT)/rv32-ot/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+	@mkdir -p $(dir $@)
+	$(RV)gcc $(RVFLAGS) -DMG_OTRCP $(CFLAGS_COMMON) -c $< -o $@
 $(OUT)/rv32-ot/obj/%.o: %.c $(OUT)/rv32-ot/include/syscfg/syscfg.h
 	$(RV)gcc $(RVFLAGS) -DMG_OTRCP $(CFLAGS_COMMON) $(INC) $(OT_INC) -c $< -o $@
 $(OUT)/rv32-ot/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
 $(OUT)/rv32-ot/nimble-otrcp.elf: $(RV_OT_OBJ) $(call OT_LIBS,rv32) $(EX)/arch/rv32/soc.ld
 	$(RV)gcc -march=rv32im -mabi=ilp32 -specs=picolibc.specs -nostartfiles -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld \
-	  -Wl,--defsym=vfprintf=__i_vfprintf -Wl,-Map,$(OUT)/rv32-ot/nimble-otrcp.map -o $@ $(RV_OT_OBJ) \
+	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) -Wl,-Map,$(OUT)/rv32-ot/nimble-otrcp.map -o $@ $(RV_OT_OBJ) \
 	  -Wl,--start-group $(call OT_LIBS,rv32) -Wl,--end-group -lc -lgcc
 	$(RV)size $@
 	$(RV)objcopy -O binary $@ $(OUT)/rv32-ot/nimble-otrcp.bin

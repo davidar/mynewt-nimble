@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: MIT */
+/* The soft core's IPv6 presence on lwIP (src/net_lwip.c), independent of the SoC: frames in, frames out, a clock.
+ * src/mg_lwip.c ties it to the SocFrames page; test/lwip_host.c to stdin/stdout for the host tests. */
+#ifndef SDRSOC_NET_LWIP_H
+#define SDRSOC_NET_LWIP_H
+#include <stdint.h>
+
+#define NETL_MAX_FRAME 1514u
+#define NETL_MAX_WORDS ((NETL_MAX_FRAME + 2u + 3u) / 4u)
+
+struct netl_stats {
+    uint32_t rx_frames, rx_lwip, rx_fabric, rx_ignored, rx_bad, rs_seen, ra_sent, tx_frames, tx_busy, tx_drop;
+};
+extern struct netl_stats netl_stats;
+
+/* mac: the Ethernet address the fabric answers on; ula: the /64 prefix to advertise (the board takes ::1).
+ * mdns_host / mdns_services are used only in an MG_NET_MDNS build: the host name (".local" is added) and a list of
+ * services "<service>.<_udp|_tcp>:<port>" separated by spaces, e.g. "_etherbone._udp:60368" (NULL or "": none). */
+void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host, const char *mdns_services,
+               uint32_t now_us);
+/* one received frame (Ethernet header first); now_us: a free-running 32-bit microsecond clock */
+void netl_input(const uint8_t *frame, uint32_t len, uint32_t now_us);
+/* timers; returns the microseconds until the next call is needed (at most 1 s) */
+uint32_t netl_poll(uint32_t now_us);
+
+/* provided by the caller: send one frame. words: 2 zero bytes, then the frame (len bytes), zero padded to a word.
+ * Returns 1 if taken, 0 if the transmitter has no room now. */
+int netl_output(const uint32_t *words, uint32_t len);
+#endif

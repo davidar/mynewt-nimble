@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: MIT
+"""Vectors for src/net_lwip.c on the host (test/lwip_host.c; `make lwip-test LWIP=1 LWIP_SRC=... [MDNS=1]`).
+
+Frames are built here from the RFCs (4861 neighbour discovery and router advertisements, 4443 echo, 2710 MLDv1,
+6762/6763 mDNS / DNS-SD), independent of the C code. Checks: the RA bytes and timing (first after 0.5 s, then every
+4 s; unicast RA to a soliciting host at once; an RS from :: gets a multicast RA no sooner than 3 s after the last),
+NS -> NA for the ULA address (S | O, DAD -> ff02::1 with O), echo to the ULA address, nothing for the link-local
+address's echo / NS (the fabric answers those), RA input ignored, MLD reports for the solicited-node groups, and with
+--mdns: AAAA for <host>.local, PTR / SRV for a service.
+Usage: lwip_test.py <lwip_host binary> [--mdns]"""
+import struct
+import subprocess
+import sys
+
+MAC = bytes.fromhex("020000000001")
+ULA = bytes.fromhex("fd00000000000000")
+HOST_MAC = bytes.fromhex("020000aabbcc")
+HOST_LL = bytes.fromhex("fe80000000000000000000fffeaabbcc")
+ALL_NODES = bytes.fromhex("ff020000000000000000000000000001")
+ALL_ROUTERS = bytes.fromhex("ff020000000000000000000000000002")
+MDNS_GRP = bytes.fromhex("ff0200000000000000000000000000fb")
+DEBUG = False
+HOST, SERVICES = "board", "_etherbone._udp:60368 _hci._udp:5002"
+
+
+def ll_of(mac):
+    return b"\xfe\x80" + bytes(6) + bytes([mac[0] ^ 2]) + mac[1:3] + b"\xff\xfe" + mac[3:6]
+
+
+LL = ll_of(MAC)
+ULA1 = ULA + bytes(7) + b"\x01"
+
+
+def csum(data, s=0):
+    if len(data) & 1:
+        data += b"\0"
+    for i in range(0, len(data), 2):
+        s += (data[i] << 8) | data[i + 1]
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return s
+
+
+def mcast_mac(ip):
+    return b"\x33\x33" + ip[12:16]
+
+
+def ip6(smac, dmac, sip, dip, nh, payload, hop):
+    return dmac + smac + b"\x86\xdd" + struct.pack(">IHBB", 0x60000000, len(payload), nh, hop) + sip + dip + payload
+
+
+def l4(sip, dip, nh, msg, off):
+    m = bytearray(msg)
+    m[off:off + 2] = b"\0\0"
+    c = ~csum(bytes(m), csum(sip + dip) + len(m) + nh) & 0xFFFF
+    struct.pack_into(">H", m, off, c or (0xFFFF if nh == 17 else 0))
+    return bytes(m)
+
+
+def icmp6(smac, dmac, sip, dip, msg, hop=255):
+    return ip6(smac, dmac, sip, dip, 58, l4(sip, dip, 58, msg, 2), hop)
+
+
+def udp6(smac, dmac, sip, dip, sport, dport, data, hop=255):
+    u = struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data
+    return ip6(smac, dmac, sip, dip, 17, l4(sip, dip, 17, u, 6), hop)
+
+
+def ra(dmac, dip):
+    msg = struct.pack(">BBHBBHII", 134, 0, 0, 0, 0, 0, 0, 0) + b"\x01\x01" + MAC
+    msg += struct.pack(">BBBBIII", 3, 4, 64, 0xC0, 7200, 3600, 0) + ULA + bytes(8)
+    return icmp6(MAC, dmac, LL, dip, msg)
+
+
+def rs(src_ip, src_mac=HOST_MAC):
+    msg = struct.pack(">BBHI", 133, 0, 0, 0) + (b"\x01\x01" + src_mac if src_ip != bytes(16) else b"")
+    return icmp6(src_mac, mcast_mac(ALL_ROUTERS), src_ip, ALL_ROUTERS, msg)
+
+
+def sn(ip):
+    return bytes.fromhex("ff0200000000000000000001ff") + ip[13:16]
+
+
+def ns(target, src_ip=HOST_LL):
+    msg = struct.pack(">BBHI", 135, 0, 0, 0) + target + (b"\x01\x01" + HOST_MAC if src_ip != bytes(16) else b"")
+    return icmp6(HOST_MAC, mcast_mac(sn(target)), src_ip, sn(target), msg)
+
+
+def na(target, dad=False):
+    msg = struct.pack(">BBHB3x", 136, 0, 0, 0x20 if dad else 0x60) + target + b"\x02\x01" + MAC
+    if dad:
+        return icmp6(MAC, mcast_mac(ALL_NODES), target, ALL_NODES, msg)
+    return icmp6(MAC, HOST_MAC, target, HOST_LL, msg)
+
+
+def echo(dst, typ=128, smac=HOST_MAC, dmac=MAC, sip=HOST_LL, hop=64):
+    msg = struct.pack(">BBHHH", typ, 0, 0, 0x1234, 7) + bytes(range(40))
+    return icmp6(smac, dmac, sip, dst, msg, hop)
+
+
+def run(binary, records, mdns=False):
+    """records: [(t_us, frame or b"")] -> [(t_us, frame)] the stack sent"""
+    args = [binary, MAC.hex(), ULA.hex()] + ([HOST, SERVICES] if mdns else [])
+    inp = b"".join(struct.pack("<II", t, len(f)) + f for t, f in records)
+    r = subprocess.run(args, input=inp, capture_output=True, check=True)
+    if DEBUG: sys.stderr.write(r.stderr.decode())
+    out, o = [], r.stdout
+    while o:
+        t, n = struct.unpack_from("<II", o)
+        out.append((t, o[8:8 + n]))
+        o = o[8 + n:]
+    return out
+
+
+def icmp_type(f):
+    if f[12:14] != b"\x86\xdd":
+        return None
+    nh, p = f[20], 54
+    if nh == 0:                                     # hop-by-hop (MLD's router alert)
+        nh, p = f[54], 54 + 8 * (f[55] + 1)
+    return f[p] if nh == 58 else None
+
+
+def no_mld(out):
+    return [(t, f) for t, f in out if icmp_type(f) not in (131, 132, 143)]
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + (": " + str(detail) if detail and not cond else ""))
+    return bool(cond)
+
+
+def dns_name(b, o):
+    labels, jumped, end = [], False, None
+    while True:
+        n = b[o]
+        if n >= 0xC0:
+            if not jumped:
+                end = o + 2
+            o, jumped = ((n & 0x3F) << 8) | b[o + 1], True
+            continue
+        o += 1
+        if n == 0:
+            break
+        labels.append(b[o:o + n].decode())
+        o += n
+    return ".".join(labels), (end if jumped else o)
+
+
+def dns_records(msg):
+    qd, an, ns_, ar = struct.unpack_from(">HHHH", msg, 4)
+    o, recs = 12, []
+    for _ in range(qd):
+        _, o = dns_name(msg, o)
+        o += 4
+    for _ in range(an + ns_ + ar):
+        name, o = dns_name(msg, o)
+        typ, cls, ttl, rl = struct.unpack_from(">HHIH", msg, o)
+        o += 10
+        rd = msg[o:o + rl]
+        if typ == 12:
+            rd = dns_name(msg, o)[0]
+        elif typ == 33:
+            rd = (struct.unpack_from(">HHH", msg, o), dns_name(msg, o + 6)[0])
+        recs.append((name, typ, rd))
+        o += rl
+    return recs
+
+
+def dns_query(name, qtype):
+    q = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0)
+    for lab in name.split("."):
+        q += bytes([len(lab)]) + lab.encode()
+    return q + b"\0" + struct.pack(">HH", qtype, 1)
+
+
+def mdns_out(out):
+    for t, f in out:
+        if f[12:14] == b"\x86\xdd" and f[20] == 17 and f[38:54] == MDNS_GRP and f[56:58] == b"\x14\xe9":
+            yield t, f, f[62:]
+
+
+def main():
+    binary, mdns = sys.argv[1], "--mdns" in sys.argv
+    ok = True
+    # timing and bytes of the periodic RA
+    out = no_mld(run(binary, [(0, b""), (400000, b""), (600000, b""), (4500000, b""), (4700000, b"")], mdns))
+    ras = [(t, f) for t, f in out if icmp_type(f) == 134]
+    ok &= check("periodic RA at 0.6 s and 4.7 s, byte for byte", ras == [(600000, ra(mcast_mac(ALL_NODES), ALL_NODES)),
+                (4700000, ra(mcast_mac(ALL_NODES), ALL_NODES))], [(t, f.hex()) for t, f in ras])
+    # RS from a host address: unicast RA at once
+    out = no_mld(run(binary, [(0, b""), (1000000, rs(HOST_LL))], mdns))
+    got = [(t, f) for t, f in out if icmp_type(f) == 134]
+    ok &= check("RS from fe80:: -> unicast RA at once", (1000000, ra(HOST_MAC, HOST_LL)) in got, got)
+    # RS from :: right after the first multicast RA: next multicast RA 3 s after it
+    out = no_mld(run(binary, [(0, b""), (600000, b""), (1000000, rs(bytes(16))), (3500000, b""), (3700000, b"")], mdns))
+    got = [t for t, f in out if f == ra(mcast_mac(ALL_NODES), ALL_NODES)]
+    ok &= check("RS from :: -> multicast RA no sooner than 3 s after the last", got == [600000, 3700000], got)
+    # neighbour discovery and echo for the ULA address (lwIP's), not for the link-local one (the fabric's)
+    recs = [(0, b""), (1000, ns(ULA1)), (2000, ns(ULA1, bytes(16))), (3000, echo(ULA1)), (4000, echo(LL)),
+            (5000, ns(LL)), (6000, ra(HOST_MAC, LL))]
+    out = [(t, f) for t, f in no_mld(run(binary, recs, mdns)) if icmp_type(f) != 134]
+    ok &= check("NS for the ULA -> NA S|O with the target link-layer address", (1000, na(ULA1)) in out, out)
+    ok &= check("DAD NS for the ULA -> NA to ff02::1 with O", (2000, na(ULA1, dad=True)) in out, out)
+    reply = icmp6(MAC, HOST_MAC, ULA1, HOST_LL, struct.pack(">BBHHH", 129, 0, 0, 0x1234, 7) + bytes(range(40)), 64)
+    ok &= check("echo to the ULA -> reply, hop limit 64", (3000, reply) in out, out)
+    ok &= check("nothing else (link-local echo / NS left to the fabric, RA input ignored)", len(out) == 3,
+                [(t, f.hex()) for t, f in out])
+    # MLD: reports for the solicited-node groups the stack joined. The very first report for the link-local's own
+    # group leaves from :: (lwIP joins while it assigns that address; RFC 3590 allows ::), the unsolicited repeat
+    # (RFC 2710 4) from the link-local; every group must have a report from the link-local within a second
+    out = run(binary, [(0, b"")] + [(t, b"") for t in range(100000, 1000001, 100000)], mdns)
+    mld = [f for t, f in out if icmp_type(f) == 131]
+    from_ll = {f[70:86] for f in mld if f[22:38] == LL}
+    groups = {f[70:86] for f in mld}
+    ok &= check("MLDv1 reports for ff02::1:ff00:1 and every joined group from the link-local, hop limit 1",
+                sn(ULA1) in from_ll and groups <= from_ll and all(f[21] == 1 and f[22:38] in (LL, bytes(16))
+                                                                 for f in mld), [f.hex() for f in mld])
+    if mdns:
+        q1 = udp6(HOST_MAC, mcast_mac(MDNS_GRP), HOST_LL, MDNS_GRP, 5353, 5353, dns_query(HOST + ".local", 28))
+        q2 = udp6(HOST_MAC, mcast_mac(MDNS_GRP), HOST_LL, MDNS_GRP, 5353, 5353, dns_query("_etherbone._udp.local", 12))
+        out = run(binary, [(0, b"")] + [(t, b"") for t in range(100000, 3000001, 50000)] +
+                  [(3100000, q1), (3200000, b""), (3300000, b""), (3600000, b""), (4500000, q2), (4600000, b""),
+                   (4800000, b""), (5100000, b"")], mdns)
+        ms = list(mdns_out(out))           # q2 > 1 s after q1's answer: a record is multicast at most once a second
+                                           # (RFC 6762 6), and q2's answer carries the AAAA records again
+        ok &= check("mDNS probes and announces at start-up", any(t < 3000000 for t, f, m in ms), len(ms))
+        after = [(t, dns_records(m)) for t, f, m in ms if t >= 3100000]
+        aaaa = {rd for t, rs_ in after for n, ty, rd in rs_ if t < 4500000 and ty == 28 and n == HOST + ".local"}
+        ok &= check("AAAA query for <host>.local -> both addresses", {ULA1, LL} <= aaaa, aaaa)
+        srv = [rd for t, rs_ in after for n, ty, rd in rs_ if t >= 4500000 and ty == 33]
+        ptr = [rd for t, rs_ in after for n, ty, rd in rs_ if t >= 4500000 and ty == 12]
+        ok &= check("PTR query for _etherbone._udp.local -> PTR + SRV port 60368 on <host>.local",
+                    "%s._etherbone._udp.local" % HOST in ptr and any(p[2] == 60368 and h == HOST + ".local"
+                                                                     for p, h in srv), (ptr, srv))
+        ok &= check("mDNS answers to ff02::fb from the link-local, hop limit 255",
+                    all(f[21] == 255 and f[22:38] == LL for t, f, m in ms))
+    print("ALL PASS" if ok else "FAILED")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

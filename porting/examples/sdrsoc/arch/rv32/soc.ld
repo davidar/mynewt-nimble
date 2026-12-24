@@ -4,7 +4,7 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 MEMORY { RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 256K }
-STACK_SIZE = 4K;
+STACK_SIZE = DEFINED(MG_STACK_SIZE) ? MG_STACK_SIZE : 4K;    /* Makefile STACK_BYTES=<bytes> (MDNS=1 builds: 8 KB) */
 
 SECTIONS
 {
