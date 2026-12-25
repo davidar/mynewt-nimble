@@ -24,7 +24,7 @@
 #   make otrcp-bench OT_SRC=...   the platform + OpenThread on RV32IM in the ISS (tools/rv32sim.py): cycles per path, the
 #                 longest interrupts-masked window and the ISR length (what NimBLE's T_IFS path can wait behind), stack
 # CFG: the syscfg overrides (default cfg/syscfg.yml); another file gives a variant build, e.g. for footprints
-# NET_DEFS: e.g. -DMG_NET_RA_PERIOD_US=5000 for a short-period RA build (simulation; src/mg_net.c)
+# NET_DEFS: e.g. -DMG_NET_RA_PERIOD_US=5000 for a fixed short-period RA build (simulation; include/sdrsoc/ra_sched.h)
 # HCI_DEFS: e.g. -DMG_HCI_HOST_SILENCE_US=2000000 for a 2 s host-silence timer (tests; 0 = off; hci_mbox.c)
 # MG_FW_GIT: the tree's git describe, built into the firmware's id (vendor command 0xFFF3, hci_mbox.c)
 # Board identity, all optional (the defaults carry none; a different value needs a fresh OUT):
@@ -63,7 +63,7 @@ LWIP          ?= 0
 MDNS          ?= 0
 LWIP_SRC      ?=
 ifeq ($(LWIP),1)
-NET_SRC       := $(EX)/src/mg_lwip.c $(EX)/src/net_lwip.c
+NET_SRC       := $(EX)/src/mg_lwip.c $(EX)/src/net_lwip.c $(EX)/src/ra_sched.c
 RV_STR_SRC    := $(EX)/src/mg_string.c
 LWIP_CSRC     := $(addprefix core/,init.c def.c mem.c memp.c netif.c pbuf.c timeouts.c udp.c inet_chksum.c ip.c) \
 	$(addprefix core/ipv6/,ethip6.c icmp6.c inet6.c ip6.c ip6_addr.c mld6.c nd6.c) netif/ethernet.c \
@@ -72,7 +72,7 @@ LWIP_INC      := -I$(EX)/lwip -I$(LWIP_SRC)/src/include
 LWIP_DEFS     := $(if $(filter 1,$(MDNS)),-DMG_NET_MDNS $(if $(MDNS_HOST),-DMG_MDNS_HOST='"$(MDNS_HOST)"') \
 	$(if $(MDNS_SERVICES),-DMG_MDNS_SERVICES='"$(MDNS_SERVICES)"'))
 else
-NET_SRC       := $(EX)/src/mg_net.c
+NET_SRC       := $(EX)/src/mg_net.c $(EX)/src/ra_sched.c
 endif
 # the mDNS responder's deepest path (a probe tiebreak inside response handling) needs ~3.5 KB of stack on its own
 comma         := ,
@@ -157,7 +157,7 @@ lwip-host:
 $(OUT)/lwip-host/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	gcc -O1 -g -DMG_NATIVE $(LWIP_INC) $(LWIP_DEFS) -c $< -o $@
-$(OUT)/lwip-host/lwip_host: $(EX)/test/lwip_host.c $(EX)/src/net_lwip.c $(call LWIP_OBJ,lwip-host)
+$(OUT)/lwip-host/lwip_host: $(EX)/test/lwip_host.c $(EX)/src/net_lwip.c $(EX)/src/ra_sched.c $(call LWIP_OBJ,lwip-host)
 	gcc -O1 -g -Wall -DMG_NATIVE $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) -I$(EX)/include $(LDWRAP) -o $@ $^
 # cycles and stack per path on RV32IM in the ISS (test/lwip_bench.py); LWIP=1 MDNS=1 LWIP_SRC=...
 lwip-bench:
@@ -165,7 +165,7 @@ lwip-bench:
 	@mkdir -p $(OUT)/lwip-bench
 	$(RV)gcc $(subst $(RVARCH),rv32im_zicsr,$(RVFLAGS)) -I$(EX)/include $(LWIP_INC) $(LWIP_DEFS) -nostartfiles \
 	  -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf $(LDWRAP) -o $(OUT)/lwip-bench/lwip_bench.elf \
-	  $(EX)/arch/rv32/start.S $(EX)/test/lwip_bench.c $(EX)/src/net_lwip.c $(EX)/src/mg_string.c $(addprefix $(LWIP_SRC)/src/,$(LWIP_CSRC)) -lc -lgcc
+	  $(EX)/arch/rv32/start.S $(EX)/test/lwip_bench.c $(EX)/src/net_lwip.c $(EX)/src/ra_sched.c $(EX)/src/mg_string.c $(addprefix $(LWIP_SRC)/src/,$(LWIP_CSRC)) -lc -lgcc
 	$(PYTHON) -I $(EX)/test/lwip_bench.py $(OUT)/lwip-bench/lwip_bench.elf
 
 lwip-test: lwip-host
@@ -186,6 +186,12 @@ enc-test: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	  -o $(OUT)/enc_test $(EX)/test/enc_test.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c $(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c \
 	  $(EX)/arch/native/aes_model.c $(EX)/src/rxcal.c
 	$(OUT)/enc_test
+
+# the Router Advertisement timing (src/ra_sched.c, RFC 4861 6.2.4 / 6.2.6) on the host
+ra-test:
+	@mkdir -p $(OUT)
+	gcc -O1 -g -Wall -Wextra -I$(EX)/include -o $(OUT)/ra_sched_test $(EX)/test/ra_sched_test.c $(EX)/src/ra_sched.c
+	$(OUT)/ra_sched_test
 
 lonotice-test:
 	@mkdir -p $(OUT)

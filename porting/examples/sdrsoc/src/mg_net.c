@@ -1,18 +1,23 @@
 /* SPDX-License-Identifier: MIT */
 /* The soft core's network presence on a SoC with the SocFrames page (sdrsoc/regs.h): plug and play IPv6 on the board's CDC-NCM link with no host configuration.
  *
- *  - Router Advertisements (RFC 4861 4.2, 6.2) from the link-local address (modified EUI-64 of MG_NET_MAC) to ff02::1 every MG_NET_RA_PERIOD_US
- *    (4 s): hop limit 255, router lifetime 0 (never a default router), cur hop limit / reachable / retrans 0
- *    (unspecified), M = O = 0 (no DHCPv6), Source Link-Layer Address option, Prefix Information MG_NET_ULA_PREFIX::/64
- *    with L = A = 1, valid 2 h, preferred 1 h. The host's SLAAC gives it an address in the prefix and the on-link
- *    route; NetworkManager's default `ipv6.method auto` profile activates on that.
- *  - Router Solicitation from a host address: a unicast RA to the solicitor at once (RFC 4861 6.2.6 allows it; no
- *    rate limit applies to unicast). From :: : a multicast RA within MG_NET_RS_DELAY_US, but never sooner than
- *    MG_NET_MC_MIN_US (3 s, MIN_DELAY_BETWEEN_RAS) after the previous multicast RA.
+ *  - Router Advertisements (RFC 4861 4.2, 6.2) from the link-local address (modified EUI-64 of MG_NET_MAC) to ff02::1
+ *    on RFC 4861's schedule (src/ra_sched.c): the first 0.5 s after start-up, the first three at most 16 s apart
+ *    (6.2.4), then every 66-200 s at random (MinRtrAdvInterval / MaxRtrAdvInterval, 6.2.1); hop limit 255, router
+ *    lifetime 0 (never a default router), cur hop limit / reachable / retrans 0 (unspecified), M = O = 0 (no DHCPv6),
+ *    Source Link-Layer Address option, Prefix Information MG_NET_ULA_PREFIX::/64 with L = A = 1, valid 2 h, preferred
+ *    1 h. The host's SLAAC gives it an address in the prefix and the on-link route; NetworkManager's default
+ *    `ipv6.method auto` profile activates on that. (Until 25 Dec 2026 an RA left every 4 s for life: dhcpcd ran its
+ *    hook script ~21,600 times a day.)
+ *  - Router Solicitation (6.2.6): answered 0..0.5 s later (random, MAX_RA_DELAY_TIME): a unicast RA to a soliciting
+ *    host address; from :: (or a second host while one answer is pending) a multicast RA, never sooner than 3 s
+ *    (MIN_DELAY_BETWEEN_RAS) after the previous multicast RA.
  *  - Neighbour Solicitation for <prefix>::1 (to it or to ff02::1:ff00:1; RFC 4861 7.2.3-7.2.4): Neighbour
- *    Advertisement with S = 1 (or to ff02::1 with S = 0 for DAD from ::), O = 1, R = 0 as the gateware responder
- *    answers for the link-local address, and the Target Link-Layer Address option.
- *  - ICMPv6 echo to <prefix>::1 (RFC 4443): echo reply, hop limit 64 (the gateware answers the link-local one).
+ *    Advertisement with S = 1 (or to ff02::1 with S = 0 for DAD from ::), O = 1, R = 1 (4.4: this node sends RAs, so
+ *    it is a router to the host; an NA with R = 0 clears the host's IsRouter mark, 7.2.5; the gateware responder sets
+ *    R for the link-local address the same way), and the Target Link-Layer Address option.
+ *  - ICMPv6 echo to <prefix>::1 (RFC 4443): echo reply, hop limit 64 (the gateware answers the link-local one and
+ *    echo to ff02::1; frames to ff02::1 reach this code too and are ignored here, so one reply leaves).
  *
  * Runs in the lowest-priority context there is on this core: the LL task's event queue (the one thread; everything
  * time-critical in the LL runs in the radio and timer interrupts). The SocFrames interrupt (MG_X_IRQ_NET_RX, level)
@@ -27,18 +32,8 @@
 #include "controller/ble_ll.h"
 #include "sdrsoc/arch.h"
 #include "sdrsoc/net.h"
+#include "sdrsoc/ra_sched.h"
 
-#ifndef MG_NET_RA_PERIOD_US
-#define MG_NET_RA_PERIOD_US 4000000u    /* periodic multicast RA (>= MinRtrAdvInterval 3 s, RFC 4861 6.2.1) */
-#endif
-#ifndef MG_NET_RA_FIRST_US
-#define MG_NET_RA_FIRST_US 500000u      /* first RA after start-up */
-#endif
-#ifndef MG_NET_MC_MIN_US
-#define MG_NET_MC_MIN_US 3000000u       /* MIN_DELAY_BETWEEN_RAS for RS-triggered multicast RAs */
-#endif
-#define MG_NET_RS_DELAY_US 100000u      /* RS from :: -> multicast RA this soon (when the rate limit allows) */
-#define MG_NET_RETRY_US 10000u          /* TX FIFO full: try again this much later */
 #define RA_VALID_S 7200u
 #define RA_PREFERRED_S 3600u
 
@@ -74,12 +69,7 @@ static uint32_t txw[MAX_WORDS];
 static struct ble_npl_event net_ev;
 static struct ble_npl_callout net_co;
 static uint8_t net_on;
-static uint32_t next_ra;            /* next periodic multicast RA */
-static uint32_t last_mc;            /* the last multicast RA */
-static uint8_t mc_req;              /* an RS from :: asked for a multicast RA */
-static uint32_t mc_at;
-
-static int after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+static struct mg_ra ra;             /* when RAs are due (src/ra_sched.c) */
 
 static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t s)
 {
@@ -204,19 +194,7 @@ static void rx_frame(uint32_t len, uint32_t now)
             return;
         }
         mg_net_stats.rs_seen++;
-        if (!is_zero16(src)) {
-            uint8_t dmac[6], dip[16];
-            memcpy(dmac, f + 6, 6);
-            memcpy(dip, src, 16);
-            send_ra(dmac, dip);
-        } else if (!mc_req) {
-            uint32_t t = now + MG_NET_RS_DELAY_US;
-            if (!after(t, last_mc + MG_NET_MC_MIN_US)) {
-                t = last_mc + MG_NET_MC_MIN_US;
-            }
-            mc_req = 1;
-            mc_at = t;
-        }
+        mg_ra_solicit(&ra, now, f + 6, src);
     } else if (type == 135) {                                            /* Neighbour Solicitation */
         if (hop != 255 || plen < 24 || memcmp(m + 8, ula_addr, 16) ||
             (memcmp(dst, ula_addr, 16) && memcmp(dst, ula_sn, 16))) {
@@ -230,7 +208,7 @@ static void rx_frame(uint32_t len, uint32_t now)
         uint8_t *r = TXF + 54;
         memset(r, 0, 32);
         r[0] = 136;
-        r[4] = dad ? 0x20 : 0x60;                                        /* S (unless DAD) | O */
+        r[4] = dad ? 0xA0 : 0xE0;                                        /* R | S (unless DAD) | O */
         memcpy(r + 8, ula_addr, 16);
         r[24] = 2; r[25] = 1;                                            /* Target Link-Layer Address */
         memcpy(r + 26, own_mac, 6);
@@ -268,11 +246,7 @@ static void rx_frame(uint32_t len, uint32_t now)
 
 static void arm(uint32_t now)
 {
-    uint32_t t = next_ra;
-    if (mc_req && after(t, mc_at)) {
-        t = mc_at;
-    }
-    int32_t d = (int32_t)(t - now);
+    int32_t d = (int32_t)(mg_ra_deadline(&ra) - now);
     ble_npl_callout_reset(&net_co, d > 0 ? (ble_npl_time_t)d : 1);
 }
 
@@ -281,15 +255,12 @@ static void net_poll(struct ble_npl_event *ev)
     (void)ev;
     uint32_t now = os_cputime_get32();
     mg_net_stats.polls++;
-    /* timers: periodic RA, an RS-requested multicast RA */
-    if (after(now, next_ra) || (mc_req && after(now, mc_at))) {
-        if (send_ra(mc_all_nodes, all_nodes)) {
-            last_mc = now;
-            next_ra = now + MG_NET_RA_PERIOD_US;
-            mc_req = 0;
-        } else {
-            next_ra = now + MG_NET_RETRY_US;
-        }
+    /* timers: a due RA (periodic, or answering a solicitation) */
+    int due = mg_ra_due(&ra, now);
+    if (due == MG_RA_MULTICAST) {
+        mg_ra_sent(&ra, now, due, send_ra(mc_all_nodes, all_nodes));
+    } else if (due == MG_RA_UNICAST) {
+        mg_ra_sent(&ra, now, due, send_ra(ra.uc_mac, ra.uc_ip));
     }
     /* one received frame */
     uint32_t st = mg_rd(MG_X_NET_RX_STAT);
@@ -337,8 +308,14 @@ int mg_net_init(void)
     ble_npl_event_init(&net_ev, net_poll, NULL);
     ble_npl_callout_init(&net_co, &g_ble_ll_data.ll_evq, net_poll, NULL);
     uint32_t now = os_cputime_get32();
-    next_ra = now + MG_NET_RA_FIRST_US;
-    last_mc = now - MG_NET_MC_MIN_US;
+    /* the RA timer's random intervals: seeded from the MAC (distinct per board) and the clock; RFC 4861 6.2.4 asks
+     * only that two routers on a link do not synchronise */
+    uint32_t seed = now ^ ((uint32_t)own_mac[2] << 24 | (uint32_t)own_mac[3] << 16 | (uint32_t)own_mac[4] << 8 | own_mac[5]);
+    uint32_t rb = mg_rd(MG_RNG);
+    if (rb & (1u << 31)) {
+        seed ^= (rb & 0xFFu) << 8;              /* one TRNG byte when one is waiting (never waits for it) */
+    }
+    mg_ra_init(&ra, now, seed);
     ble_npl_callout_reset(&net_co, MG_NET_RA_FIRST_US);
     uint32_t s = mg_irq_save();
     mg_wr(MG_IRQ_EN, mg_rd(MG_IRQ_EN) | MG_X_IRQ_NET_RX);

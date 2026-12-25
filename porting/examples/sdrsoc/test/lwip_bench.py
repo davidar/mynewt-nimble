@@ -42,7 +42,7 @@ def main(elf):
     feed("NS for the ULA -> NA", T.ns(T.ULA1), 3100000)
     feed("echo (40 bytes) to the ULA -> reply", T.echo(T.ULA1), 3200000)
     feed("echo to the link-local (filtered: the fabric's)", T.echo(T.LL), 3300000)
-    feed("RS from fe80:: -> unicast RA", T.rs(T.HOST_LL), 3400000)
+    feed("RS from fe80:: (unicast RA scheduled 0-0.5 s on)", T.rs(T.HOST_LL), 3400000)
     q1 = T.udp6(T.HOST_MAC, T.mcast_mac(T.MDNS_GRP), T.HOST_LL, T.MDNS_GRP, 5353, 5353,
                 T.dns_query("board.local", 28))
     q2 = T.udp6(T.HOST_MAC, T.mcast_mac(T.MDNS_GRP), T.HOST_LL, T.MDNS_GRP, 5353, 5353,
