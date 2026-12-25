@@ -2,7 +2,10 @@
 """src/net_lwip.c (lwIP, MDNS=1) on RV32IM in tools/rv32sim.py: cycles and lowest stack per path (init, the RA timer,
 NS -> NA, echo, an mDNS AAAA query and a PTR query). All of it runs in the LL task's event queue with interrupts
 enabled (net_lwip masks nothing), so the numbers are how long one network event holds up the next queued LL event,
-not an interrupt latency. Cycle model and its assumptions: tools/rv32sim.py. Usage: lwip_bench.py <lwip_bench.elf>"""
+not an interrupt latency. Cycle model and its assumptions: tools/rv32sim.py. Usage: lwip_bench.py <lwip_bench.elf>
+
+Probes and announcements go out one record set per poll (net_lwip.c, "Probes and announcements in slices"): exit 1
+if any start-up poll holds the queue for longer than MAX_HOLD_US, or if the splitter never split anything."""
 import os
 import struct
 import sys
@@ -13,6 +16,7 @@ from rv32sim import Sim, cycles  # noqa: E402
 import lwip_test as T  # noqa: E402
 
 MHZ = 120
+MAX_HOLD_US = 500
 
 
 def main(elf):
@@ -60,7 +64,14 @@ def main(elf):
         print("%-*s %8d cycles %7.1f us  stack %5d B  frames out %d" % (w, what, c, c / MHZ, sp, n))
     for k, (c, sp, n) in agg.items():
         print("%-*s %8d cycles %7.1f us  stack %5d B  frames out %d" % (w, k, c, c / MHZ, sp, n))
+    # struct netl_stats: 10 counters, then mdns_split, mdns_chunks, mdns_whole
+    split, chunks, whole = struct.unpack_from("<3I", s.mem, s.sym["netl_stats"] + 40)
+    print("mDNS splitter: %d messages split into %d packets, %d sent whole" % (split, chunks, whole))
+    worst = max(c for what, c, sp, n in rows if what.startswith("poll t=") and "(" not in what) / MHZ
+    ok = worst <= MAX_HOLD_US and split > 0 and whole == 0
+    print("longest start-up poll %.1f us (limit %d us): %s" % (worst, MAX_HOLD_US, "PASS" if ok else "FAIL"))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    sys.exit(main(sys.argv[1]))

@@ -399,6 +399,11 @@ an 8 KB stack), which needs a fabric that passes UDP to ff02::fb to the core. Ec
 the link-local address are left to the fabric (filtered before lwIP), so nothing is answered twice.
 `make lwip-test LWIP=1 LWIP_SRC=... [MDNS=1]` runs the stack on the host against vectors built from the RFCs;
 `make lwip-bench LWIP=1 MDNS=1 LWIP_SRC=...` prints cycles and stack per path on RV32IM in the ISS.
+With `MDNS=1`, lwIP's probes and announcements leave one record set per packet, one packet per poll of the link
+layer's event queue (`src/net_lwip.c`, linked with `-Wl,--wrap=mdns_send_outpacket`): lwIP builds them as one packet
+with every record, which held the queue for ~4 ms per announcement; split, the longest is ~0.4 ms in the ISS
+(`lwip-bench` fails above 0.5 ms). `src/mg_string.c` replaces picolibc's byte-loop `memset` / `memcpy` with word
+loops in the LWIP=1 rv32 builds (the mDNS responder clears a 260-byte name buffer for every name it handles).
 
 ## Limits
 
