@@ -81,9 +81,13 @@ LDSTACK        = $(if $(STACK_BYTES),-Wl$(comma)--defsym=MG_STACK_SIZE=$(STACK_B
 # MDNS=1: lwIP's probes and announcements go through net_lwip.c's splitter (one record set per packet and per poll)
 LDWRAP         = $(if $(filter 1,$(LWIP)),$(if $(filter 1,$(MDNS)),-Wl$(comma)--wrap=mdns_send_outpacket))
 LWIP_OBJ       = $(patsubst %.c,$(OUT)/$(1)/obj/lwip/%.o,$(LWIP_CSRC))
+# WDT_FEED=1: the core kicks the gateware's MegaPhy watchdog (MG_X_SYS_WDT_FEED) from the LL's queue (src/mg_wdt.c;
+# images built with buildopts WDTCORE=1). Off (default): no source, no define, the firmware is byte-identical
+WDT_SRC        = $(if $(filter 1,$(WDT_FEED)),$(EX)/src/mg_wdt.c)
+WDT_DEFS       = $(if $(filter 1,$(WDT_FEED)),-DMG_WDT_FEED)
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
 	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(NET_SRC) $(EX)/src/rxcal.c \
-	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c
+	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c $(WDT_SRC)
 
 
 INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
@@ -94,7 +98,7 @@ ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLI
 ID_DEFS       += $(if $(NET_MAC),-DMG_NET_MAC='$(NET_MAC)')
 ID_DEFS       += $(if $(NET_ULA),-DMG_NET_ULA_PREFIX='$(NET_ULA)')
 ID_DEFS       += $(if $(FW_TAG),-DMG_FW_TAG='"$(FW_TAG)"')
-CFLAGS_COMMON = $(ID_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+CFLAGS_COMMON = $(ID_DEFS) $(WDT_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW

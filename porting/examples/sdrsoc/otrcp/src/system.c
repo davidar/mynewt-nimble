@@ -36,7 +36,26 @@ static volatile uint8_t want_reset;
 struct otrcp_stats otrcp_stats;
 
 /* ---- the joint loop ------------------------------------------------------------------------------------------- */
+#ifdef MG_WDT_FEED
+/* the watchdog kick's owner check (src/mg_wdt.c): when the RCP's event was queued and whether it has run since */
+#include "os/os_cputime.h"
+#include "sdrsoc/wdt.h"
+static volatile uint32_t ot_queued_us;
+static volatile uint8_t ot_queued;
+void otrcp_kick(void)
+{
+    uint32_t s = mg_irq_save();
+    if (!ot_queued) { ot_queued = 1; ot_queued_us = os_cputime_get32(); }
+    mg_irq_restore(s);
+    ble_ll_event_add(&ot_ev);
+}
+int otrcp_wdt_ok(uint32_t now_us)
+{
+    return !ot_queued || (now_us - ot_queued_us) <= MG_WDT_OWNER_US;
+}
+#else
 void otrcp_kick(void) { ble_ll_event_add(&ot_ev); }
+#endif
 
 void otTaskletsSignalPending(otInstance *aInstance)
 {
@@ -71,6 +90,9 @@ static void ot_start(void)
 static void ot_run(struct ble_npl_event *ev)
 {
     (void)ev;
+#ifdef MG_WDT_FEED
+    ot_queued = 0;                            /* it ran: a kick re-queued below starts a new wait */
+#endif
     uint32_t t0 = mg_rd(MG_X_OTR_CLK_LO);
     otSysProcessDrivers(inst);
     otTaskletsProcess(inst);

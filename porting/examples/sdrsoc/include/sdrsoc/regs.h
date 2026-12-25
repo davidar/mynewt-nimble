@@ -30,6 +30,11 @@
 #define MG_SYS_SCRATCH      0x0014
 #define MG_X_SYS_STATUS     0x0024  /* R: status bits from the radio gateware (0 on images that predate it) */
 #define   MG_X_SYS_ST_BLE_TXSCALE (1u << 0)   /* BLE_SET [21:16] = the frame's attenuation in dB is applied */
+#define MG_X_SYS_WDT_FEED   0x0030  /* W: bit k set = one watchdog kick from core index k (0 = B NimBLE LL, 1 = T ot-rcp,
+                                     * 2 = N network, 3 spare); the gateware maps each transmitter class to the index
+                                     * that owns it (single-core build: every class on index 0). R: [3:0] the per-index
+                                     * toggles, [8] 1 = present (images built with WDTCORE=1; 0 elsewhere) */
+#define   MG_X_SYS_WDT_PRESENT  (1u << 8)
 
 /* ---- timer --------------------------------------------------------------------------------------------- */
 #define MG_TMR_US           0x1000  /* R: us counter; reading it latches SUB and NOW of the same strobe */

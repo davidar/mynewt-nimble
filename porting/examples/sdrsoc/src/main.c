@@ -7,6 +7,9 @@
 #include "nimble/transport.h"
 #include "sdrsoc/arch.h"
 #include "sdrsoc/net.h"
+#ifdef MG_WDT_FEED
+#include "sdrsoc/wdt.h"
+#endif
 #ifdef MG_OTRCP
 #include "otrcp_regs.h"
 #include "otrcp.h"
@@ -31,6 +34,9 @@ int main(void)
     mg_net_init();              /* RA sender etc. on a network-capable SoC (src/mg_net.c); off without SocFrames */
 #ifdef MG_OTRCP
     otrcp_init();               /* OpenThread's RCP as one event on the LL's queue (otrcp/src/system.c) */
+#endif
+#ifdef MG_WDT_FEED
+    mg_wdt_init();              /* the transmitters' owner kick (src/mg_wdt.c), after everything it watches exists */
 #endif
     ble_ll_task(NULL);          /* ble_phy_init, then the LL event loop; never returns */
     return 0;

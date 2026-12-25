@@ -94,6 +94,9 @@ static uint8_t pushbuf[MG_RXC_BUF_LEN];
 static unsigned set_slot, set_own;
 static uint64_t rxc_arm_s;
 static uint8_t hci_out[4096]; static unsigned hci_out_n;
+#ifdef MG_WDT_FEED
+static uint32_t wdt_tog;             /* MG_X_SYS_WDT_FEED writes (the gateware's toggle; MG_NO_WDT_FEED = image without it) */
+#endif
 static uint32_t air_stats[6];        /* frames sent, captured, missed (not armed / wrong channel or AA / window), cancelled */
 static uint64_t cost_rx_ns;          /* the cost model (above); the CCM / AES figures live in aes_model.c */
 static int rx_cost_due;              /* a captured frame's RX_END cost not yet paid */
@@ -509,6 +512,9 @@ uint32_t mg_rd(uint32_t off)
     case MG_SYS_ID: return 0x6D675343;
     case MG_SYS_SCRATCH: return scratch;
     case MG_X_SYS_STATUS: return getenv("MG_NO_TXSCALE") ? 0 : MG_X_SYS_ST_BLE_TXSCALE;   /* an image without the scale */
+#ifdef MG_WDT_FEED
+    case MG_X_SYS_WDT_FEED: return getenv("MG_NO_WDT_FEED") ? 0 : (wdt_tog & 1u) | MG_X_SYS_WDT_PRESENT;   /* index 0 */
+#endif
     case MG_TMR_US: { uint64_t s = samples(); l_us = (uint32_t)(s / 60); l_sub = s % 60; l_now = s & 0xFFFFFF; return l_us; }
     case MG_TMR_SUB: return l_sub;
     case MG_TMR_NOW: return l_now;
@@ -567,6 +573,9 @@ void mg_wr(uint32_t off, uint32_t v)
             if (hci_wfd >= 0 && write(hci_wfd, &b, 1) != 1) exit(3);
         }
         break;
+#ifdef MG_WDT_FEED
+    case MG_X_SYS_WDT_FEED: if (v & 1u) wdt_tog++; if (trace) fprintf(stderr, "[%10u us] wdt kick %u\n", us_now(), wdt_tog); break;
+#endif
     case MG_X_MBX_TX_EOP: hci_flush(); break;   /* packet boundary: the byte stream on stdout is self-delimiting */
     case MG_CMD: radio_cmd(v); break;
     case MG_RXC_CTRL: rxc_ctrl = v; if (!(v & 1)) rxc_state = 0; break;
