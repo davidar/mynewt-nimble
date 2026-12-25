@@ -2,10 +2,11 @@
 """Vectors for src/net_lwip.c on the host (test/lwip_host.c; `make lwip-test LWIP=1 LWIP_SRC=... [MDNS=1]`).
 
 Frames are built here from the RFCs (4861 neighbour discovery and router advertisements, 4443 echo, 2710 MLDv1,
-6762/6763 mDNS / DNS-SD), independent of the C code. Checks: the RA bytes and timing (first after 0.5 s, then every
-4 s; unicast RA to a soliciting host at once; an RS from :: gets a multicast RA no sooner than 3 s after the last),
-NS -> NA for the ULA address (S | O, DAD -> ff02::1 with O), echo to the ULA address, nothing for the link-local
-address's echo / NS (the fabric answers those), RA input ignored, MLD reports for the solicited-node groups, and with
+6762/6763 mDNS / DNS-SD), independent of the C code. Checks: the RA bytes and timing (RFC 4861 6.2.4 / 6.2.6: first
+after 0.5 s, the first three at most 16 s apart, then 66..200 s; a soliciting host gets a unicast RA 0..0.5 s later;
+an RS from :: gets a multicast RA 3..3.5 s after the last multicast one), NS -> NA for the ULA address (R | S | O,
+DAD -> ff02::1 with R | O), echo to the ULA address, nothing for the link-local address's echo / NS or for echo to
+ff02::1 (the fabric answers those), RA input ignored, MLD reports for the solicited-node groups, and with
 --mdns: AAAA for <host>.local, PTR / SRV for a service.
 Usage: lwip_test.py <lwip_host binary> [--mdns]"""
 import struct
@@ -89,7 +90,7 @@ def ns(target, src_ip=HOST_LL):
 
 
 def na(target, dad=False):
-    msg = struct.pack(">BBHB3x", 136, 0, 0, 0x20 if dad else 0x60) + target + b"\x02\x01" + MAC
+    msg = struct.pack(">BBHB3x", 136, 0, 0, 0xA0 if dad else 0xE0) + target + b"\x02\x01" + MAC   # R: we send RAs
     if dad:
         return icmp6(MAC, mcast_mac(ALL_NODES), target, ALL_NODES, msg)
     return icmp6(MAC, HOST_MAC, target, HOST_LL, msg)
@@ -285,28 +286,40 @@ def mdns_interop(binary):
 def main():
     binary, mdns = sys.argv[1], "--mdns" in sys.argv
     ok = True
-    # timing and bytes of the periodic RA
-    out = no_mld(run(binary, [(0, b""), (400000, b""), (600000, b""), (4500000, b""), (4700000, b"")], mdns))
+    # timing and bytes of the periodic RA (RFC 4861 6.2.4): 10 ms ticks to 40 s, then 100 ms ticks to 260 s
+    mra = ra(mcast_mac(ALL_NODES), ALL_NODES)
+    ticks = [(t, b"") for t in range(0, 40000000, 10000)] + [(t, b"") for t in range(40000000, 260000001, 100000)]
+    out = no_mld(run(binary, ticks, mdns))
     ras = [(t, f) for t, f in out if icmp_type(f) == 134]
-    ok &= check("periodic RA at 0.6 s and 4.7 s, byte for byte", ras == [(600000, ra(mcast_mac(ALL_NODES), ALL_NODES)),
-                (4700000, ra(mcast_mac(ALL_NODES), ALL_NODES))], [(t, f.hex()) for t, f in ras])
-    # RS from a host address: unicast RA at once
-    out = no_mld(run(binary, [(0, b""), (1000000, rs(HOST_LL))], mdns))
-    got = [(t, f) for t, f in out if icmp_type(f) == 134]
-    ok &= check("RS from fe80:: -> unicast RA at once", (1000000, ra(HOST_MAC, HOST_LL)) in got, got)
-    # RS from :: right after the first multicast RA: next multicast RA 3 s after it
-    out = no_mld(run(binary, [(0, b""), (600000, b""), (1000000, rs(bytes(16))), (3500000, b""), (3700000, b"")], mdns))
-    got = [t for t, f in out if f == ra(mcast_mac(ALL_NODES), ALL_NODES)]
-    ok &= check("RS from :: -> multicast RA no sooner than 3 s after the last", got == [600000, 3700000], got)
+    ts = [t for t, f in ras]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    ok &= check("periodic RAs byte for byte, the first at 0.5 s", ras and all(f == mra for t, f in ras) and
+                ts[0] == 500000, [(t, f.hex()) for t, f in ras[:2]])
+    ok &= check("the first three RAs at most 16 s apart, then 66..200 s (MinRtrAdvInterval / MaxRtrAdvInterval)",
+                len(ts) >= 4 and max(gaps[:2]) <= 16000000 and all(66000000 <= g <= 200100000 for g in gaps[2:]), gaps)
+    # RS from a host address: a unicast RA 0..0.5 s later (6.2.6, MAX_RA_DELAY_TIME), no multicast one
+    out = no_mld(run(binary, sorted([(0, b"")] + [(t, b"") for t in range(500000, 2000001, 10000)] +
+                                    [(1000000, rs(HOST_LL))], key=lambda r: r[0]), mdns))
+    got = [(t, f) for t, f in out if icmp_type(f) == 134 and t > 500000]
+    ok &= check("RS from fe80:: -> unicast RA 0..0.5 s later", len(got) == 1 and got[0][1] == ra(HOST_MAC, HOST_LL)
+                and 1000000 <= got[0][0] <= 1500000, got)
+    # RS from :: right after the first multicast RA: the next multicast RA 3..3.5 s after it (MIN_DELAY_BETWEEN_RAS)
+    out = no_mld(run(binary, sorted([(t, b"") for t in range(0, 5000001, 10000)] + [(1000000, rs(bytes(16)))],
+                                    key=lambda r: r[0]), mdns))
+    got = [t for t, f in out if f == mra]
+    ok &= check("RS from :: -> multicast RA 3..3.5 s after the last", len(got) == 2 and got[0] == 500000 and
+                3500000 <= got[1] <= 4000000, got)
     # neighbour discovery and echo for the ULA address (lwIP's), not for the link-local one (the fabric's)
     recs = [(0, b""), (1000, ns(ULA1)), (2000, ns(ULA1, bytes(16))), (3000, echo(ULA1)), (4000, echo(LL)),
-            (5000, ns(LL)), (6000, ra(HOST_MAC, LL))]
+            (5000, ns(LL)), (6000, ra(HOST_MAC, LL)),
+            (7000, echo(ALL_NODES, dmac=mcast_mac(ALL_NODES)))]
     out = [(t, f) for t, f in no_mld(run(binary, recs, mdns)) if icmp_type(f) != 134]
-    ok &= check("NS for the ULA -> NA S|O with the target link-layer address", (1000, na(ULA1)) in out, out)
-    ok &= check("DAD NS for the ULA -> NA to ff02::1 with O", (2000, na(ULA1, dad=True)) in out, out)
+    ok &= check("NS for the ULA -> NA R|S|O with the target link-layer address", (1000, na(ULA1)) in out, out)
+    ok &= check("DAD NS for the ULA -> NA to ff02::1 with R|O", (2000, na(ULA1, dad=True)) in out, out)
     reply = icmp6(MAC, HOST_MAC, ULA1, HOST_LL, struct.pack(">BBHHH", 129, 0, 0, 0x1234, 7) + bytes(range(40)), 64)
     ok &= check("echo to the ULA -> reply, hop limit 64", (3000, reply) in out, out)
-    ok &= check("nothing else (link-local echo / NS left to the fabric, RA input ignored)", len(out) == 3,
+    ok &= check("nothing else (link-local and ff02::1 echo / link-local NS left to the fabric, RA input ignored)",
+                len(out) == 3,
                 [(t, f.hex()) for t, f in out])
     # MLD: reports for the solicited-node groups the stack joined. The very first report for the link-local's own
     # group leaves from :: (lwIP joins while it assigns that address; RFC 3590 allows ::), the unsolicited repeat

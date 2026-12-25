@@ -434,14 +434,17 @@ command 0xFFF3 returns the timer period, the resets it made, the host packets si
 ## Network page
 
 On a SoC built with the frame path to the board's USB network interface (`MG_X_NET_*`), `src/mg_net.c` makes the
-board plug and play over IPv6: router advertisements every 4 s (router lifetime 0, so never a default router)
-carrying the ULA prefix `MG_NET_ULA_PREFIX`, answers to router solicitations, and neighbour discovery and echo for
-`<prefix>::1`. It runs on the link layer's event queue with static buffers only. Without the page it stays off.
+board plug and play over IPv6: router advertisements (router lifetime 0, so never a default router) carrying the
+ULA prefix `MG_NET_ULA_PREFIX` on RFC 4861's schedule (`src/ra_sched.c`: the first three within 33 s of start-up,
+then every 66-200 s at random; solicitations answered 0-0.5 s later, unicast to a soliciting host), and neighbour
+discovery (R flag set: the node sends advertisements) and echo for `<prefix>::1`. Echo to ff02::1 is left to the
+board's fabric responder. It runs on the link layer's event queue with static buffers only. Without the page it
+stays off. `make ra-test` checks the timing on the host.
 
 `make ... LWIP=1 LWIP_SRC=<lwIP tree>` (lwIP 2.2.1, BSD-3-Clause, not vendored) builds `src/net_lwip.c` +
-`src/mg_lwip.c` instead: the same router advertisements byte for byte (lwIP has no router-side neighbour discovery,
-so that part stays ours), with lwIP answering neighbour discovery and echo for `<prefix>::1`, sending MLD reports,
-and providing UDP. IPv6 only, no TCP: about +16 KB code and +7 KB RAM. `MDNS=1` adds lwIP's mDNS / DNS-SD
+`src/mg_lwip.c` instead: the same router advertisements byte for byte and on the same schedule (lwIP has no
+router-side neighbour discovery, so that part stays ours; its neighbour advertisements get the R flag on the way
+out), with lwIP answering neighbour discovery and echo for `<prefix>::1`, sending MLD reports, and providing UDP. IPv6 only, no TCP: about +16 KB code and +7 KB RAM. `MDNS=1` adds lwIP's mDNS / DNS-SD
 responder (`MDNS_HOST`, default `sdrsoc`; `MDNS_SERVICES`, e.g. `"_etherbone._udp:60368"`; about +14 KB code, and
 an 8 KB stack), which needs a fabric that passes UDP to ff02::fb to the core. Echo and neighbour solicitations for
 the link-local address are left to the fabric (filtered before lwIP), so nothing is answered twice.

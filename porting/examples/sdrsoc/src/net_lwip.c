@@ -3,13 +3,17 @@
  * https://savannah.nongnu.org/projects/lwip, an external tree: Makefile LWIP_SRC) doing the host-side protocols.
  *
  * Ours (lwIP has no router-side neighbour discovery):
- *  - Router Advertisements, byte for byte as src/mg_net.c sends them: from the link-local address to ff02::1 every
- *    MG_NET_RA_PERIOD_US, router lifetime 0, Source Link-Layer Address, Prefix Information <ula>::/64 L = A = 1,
- *    valid 2 h, preferred 1 h; a unicast RA at once to a soliciting host address; a multicast RA within 100 ms for a
- *    solicitation from ::, never sooner than 3 s after the previous multicast RA (RFC 4861 6.2.4-6.2.6).
+ *  - Router Advertisements, byte for byte and on the same schedule as src/mg_net.c sends them (src/ra_sched.c,
+ *    RFC 4861 6.2.4-6.2.6): from the link-local address to ff02::1, the first 0.5 s after start-up, the first three
+ *    at most 16 s apart, then every 66-200 s at random; router lifetime 0, Source Link-Layer Address, Prefix
+ *    Information <ula>::/64 L = A = 1, valid 2 h, preferred 1 h; a solicitation answered 0..0.5 s later, unicast to a
+ *    soliciting host address, multicast for one from :: (never sooner than 3 s after the previous multicast RA).
  *  - The input filter in front of lwIP: Router Solicitations come here; Router Advertisements are dropped (we are the
- *    advertiser); echo requests to the link-local address and solicitations for it are dropped because the fabric's
- *    responder answers those from the same frames, and a second answer must never leave.
+ *    advertiser); echo requests to the link-local address or to a multicast group (ff02::1: the fabric answers it,
+ *    RFC 4443 4.2; lwIP would drop it anyway, LWIP_MULTICAST_PING 0) and solicitations for the link-local address are
+ *    dropped because the fabric's responder answers those from the same frames, and a second answer must never leave.
+ *  - The R flag in lwIP's Neighbour Advertisements: lwIP's nd6 has no router setting and sends R = 0; this node sends
+ *    RAs, so linkoutput sets R (RFC 4861 4.4; R = 0 would clear the host's IsRouter mark, 7.2.5) and re-sums.
  * lwIP's (lwipopts.h):
  *  - NS for <ula>::1 -> NA (S | O, Target Link-Layer Address; DAD from :: -> ff02::1 with O only), echo to <ula>::1
  *    -> reply with hop limit 64, MLDv1 reports for the groups it joins, UDP, and with MG_NET_MDNS the mDNS / DNS-SD
@@ -32,18 +36,8 @@
 #include "lwip/prot/iana.h"
 #endif
 #include "sdrsoc/net_lwip.h"
+#include "sdrsoc/ra_sched.h"
 
-#ifndef MG_NET_RA_PERIOD_US
-#define MG_NET_RA_PERIOD_US 4000000u
-#endif
-#ifndef MG_NET_RA_FIRST_US
-#define MG_NET_RA_FIRST_US 500000u
-#endif
-#ifndef MG_NET_MC_MIN_US
-#define MG_NET_MC_MIN_US 3000000u
-#endif
-#define MG_NET_RS_DELAY_US 100000u
-#define MG_NET_RETRY_US 10000u
 #define RA_VALID_S 7200u
 #define RA_PREFERRED_S 3600u
 
@@ -59,8 +53,7 @@ static const uint8_t mc_all_nodes[6] = {0x33, 0x33, 0, 0, 0, 1};
 static uint32_t ow[NETL_MAX_WORDS];     /* outgoing frame: 2 zero bytes, then the frame */
 #define OF ((uint8_t *)ow + 2)
 
-static uint32_t next_ra, last_mc, mc_at;
-static uint8_t mc_req;
+static struct mg_ra ra;             /* when RAs are due (src/ra_sched.c) */
 static uint8_t slice_busy;      /* a frame left since the last netl_poll returned (or the chunk queue was filled) */
 
 /* lwIP's millisecond clock from the caller's 32-bit microsecond clock (wraps every 71 min; this one does not) */
@@ -82,7 +75,9 @@ uint32_t netl_rand(void)
     return rnd;
 }
 
+#ifdef MG_NET_MDNS
 static int after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+#endif
 
 static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t s)
 {
@@ -158,16 +153,6 @@ static int send_ra(const uint8_t *dmac, const uint8_t *dip)
     return ok;
 }
 
-static int is_zero16(const uint8_t *a)
-{
-    for (int i = 0; i < 16; i++) {
-        if (a[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /* Router Solicitation (checked: hop limit 255, checksum, code 0) */
 static void rs_input(const uint8_t *f, uint32_t plen, uint32_t now)
 {
@@ -177,19 +162,7 @@ static void rs_input(const uint8_t *f, uint32_t plen, uint32_t now)
         return;
     }
     netl_stats.rs_seen++;
-    if (!is_zero16(src)) {
-        uint8_t dmac[6], dip[16];
-        memcpy(dmac, f + 6, 6);
-        memcpy(dip, src, 16);
-        send_ra(dmac, dip);
-    } else if (!mc_req) {
-        uint32_t t = now + MG_NET_RS_DELAY_US;
-        if (!after(t, last_mc + MG_NET_MC_MIN_US)) {
-            t = last_mc + MG_NET_MC_MIN_US;
-        }
-        mc_req = 1;
-        mc_at = t;
-    }
+    mg_ra_solicit(&ra, now, f + 6, src);
 }
 
 static void lwip_feed(const uint8_t *f, uint32_t len)
@@ -234,6 +207,7 @@ void netl_input(const uint8_t *f, uint32_t len, uint32_t now)
         }
         if (type == 134 ||                                              /* RA: ours to send, not to learn */
             (type == 128 && !memcmp(f + 38, ll_addr, 16)) ||            /* echo to the link-local: the fabric's */
+            (type == 128 && f[38] == 0xff) ||                           /* echo to ff02::1 (multicast): the fabric's */
             (type == 135 && plen >= 24 && !memcmp(f + 62, ll_addr, 16))) {  /* NS for the link-local: the fabric's */
             netl_stats.rx_fabric++;
             return;
@@ -256,6 +230,12 @@ static err_t linkoutput(struct netif *n, struct pbuf *p)
         return ERR_IF;
     }
     pbuf_copy_partial(p, OF, p->tot_len, 0);
+    if (p->tot_len >= 54 + 24 && OF[12] == 0x86 && OF[13] == 0xdd && OF[20] == 58 && OF[54] == 136 && !(OF[58] & 0x80)) {
+        /* NA: set R (RFC 1624 incremental checksum: HC' = ~(~HC + ~m + m'), m = the flags word) */
+        uint32_t w = ((uint32_t)OF[58] << 8) | OF[59], hc = ((uint32_t)OF[56] << 8) | OF[57];
+        OF[58] |= 0x80;
+        put16(OF + 56, (uint16_t)~fold((~hc & 0xFFFFu) + (~w & 0xFFFFu) + (w | 0x8000u)));
+    }
     if (!out(p->tot_len)) {
         netl_stats.tx_drop++;
         return ERR_IF;
@@ -816,9 +796,7 @@ void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host
     ula_addr[15] = 1;
     rnd ^= ((uint32_t)mac[3] << 16) | ((uint32_t)mac[4] << 8) | mac[5];
     clk_us = now; clk_ms = 0; clk_frac = 0;
-    next_ra = now + MG_NET_RA_FIRST_US;
-    last_mc = now - MG_NET_MC_MIN_US;
-    mc_req = 0;
+    mg_ra_init(&ra, now, rnd ^ now);
     slice_busy = 0;
 #ifdef MG_NET_MDNS
     chunk_head = chunk_n = 0;
@@ -865,14 +843,11 @@ void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host
 uint32_t netl_poll(uint32_t now)
 {
     clock_at(now);
-    if (after(now, next_ra) || (mc_req && after(now, mc_at))) {
-        if (send_ra(mc_all_nodes, all_nodes)) {
-            last_mc = now;
-            next_ra = now + MG_NET_RA_PERIOD_US;
-            mc_req = 0;
-        } else {
-            next_ra = now + MG_NET_RETRY_US;
-        }
+    int due = mg_ra_due(&ra, now);
+    if (due == MG_RA_MULTICAST) {
+        mg_ra_sent(&ra, now, due, send_ra(mc_all_nodes, all_nodes));
+    } else if (due == MG_RA_UNICAST) {
+        mg_ra_sent(&ra, now, due, send_ra(ra.uc_mac, ra.uc_ip));
     }
     sys_check_timeouts();
 #ifdef MG_NET_MDNS
@@ -880,11 +855,7 @@ uint32_t netl_poll(uint32_t now)
     hold_poll();
     nsec_poll(now);
 #endif
-    uint32_t t = next_ra;
-    if (mc_req && after(t, mc_at)) {
-        t = mc_at;
-    }
-    int32_t d = (int32_t)(t - now);
+    int32_t d = (int32_t)(mg_ra_deadline(&ra) - now);
     uint32_t wait = d > 0 ? (uint32_t)d : 1u;
 #ifdef MG_NET_MDNS
     if (chunk_n && wait > MG_NET_MDNS_GAP_US) {
