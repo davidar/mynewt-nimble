@@ -1536,7 +1536,9 @@ otError otPlatRadioEnableCsl(otInstance *aInstance, uint32_t aCslPeriod, otShort
     (void)aShortAddr;
     (void)aExtAddr;                   /* the CSL IE goes into every Enhanced ACK (FL_CSL_ALL), not only the peer's */
     if (!zt_on) {
-        return OT_ERROR_NOT_IMPLEMENTED;
+        /* no Thread block: nothing to reset. OpenThread's Radio::Init calls ResetCsl unconditionally (CSL receiver
+         * config) and asserts on any error, so turning CSL off must succeed; turning it on cannot */
+        return aCslPeriod == 0 ? OT_ERROR_NONE : OT_ERROR_NOT_IMPLEMENTED;
     }
     csl_period = (uint16_t)(aCslPeriod > 0xFFFF ? 0xFFFF : aCslPeriod);
     zt_flags();
