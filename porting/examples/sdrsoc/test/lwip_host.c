@@ -58,8 +58,9 @@ int main(int argc, char **argv)
         now = h[0];
     }
     fprintf(stderr, "stats rx %u lwip %u fabric %u ignored %u bad %u rs %u ra %u tx %u mdns split %u chunks %u whole %u "
-            "tx_err %u\n", netl_stats.rx_frames, netl_stats.rx_lwip, netl_stats.rx_fabric, netl_stats.rx_ignored,
+            "tx_err %u early %u held %u replayed %u hold_full %u nsec %u\n", netl_stats.rx_frames, netl_stats.rx_lwip, netl_stats.rx_fabric, netl_stats.rx_ignored,
             netl_stats.rx_bad, netl_stats.rs_seen, netl_stats.ra_sent, netl_stats.tx_frames, netl_stats.mdns_split,
-            netl_stats.mdns_chunks, netl_stats.mdns_whole, netl_stats.mdns_tx_err);
+            netl_stats.mdns_chunks, netl_stats.mdns_whole, netl_stats.mdns_tx_err, netl_stats.mdns_early, netl_stats.mdns_held,
+            netl_stats.mdns_replayed, netl_stats.mdns_hold_full, netl_stats.mdns_nsec);
     return 0;
 }

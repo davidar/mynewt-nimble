@@ -50,7 +50,8 @@
 #define LWIP_ND6_NUM_DESTINATIONS       4
 #define LWIP_ND6_NUM_PREFIXES           1
 #define LWIP_ND6_NUM_ROUTERS            1
-#define LWIP_ND6_QUEUEING               0
+#define LWIP_ND6_QUEUEING               0       /* still one packet per unresolved neighbour (nd6.c): a unicast mDNS
+                                                   * answer to an unresolved querier waits for its NA (lwip_test.py) */
 #define MEMP_NUM_MLD6_GROUP             4
 
 #define MEM_ALIGNMENT                   4

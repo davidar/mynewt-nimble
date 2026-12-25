@@ -182,6 +182,106 @@ def mdns_out(out):
             yield t, f, f[62:]
 
 
+def dns_msg(qid, flags, questions):
+    """a DNS message with questions [(name, qtype, qu)]"""
+    q = struct.pack(">HHHHHH", qid, flags, len(questions), 0, 0, 0)
+    for name, qtype, qu in questions:
+        for lab in name.split("."):
+            q += bytes([len(lab)]) + lab.encode()
+        q += b"\0" + struct.pack(">HH", qtype, 1 | (0x8000 if qu else 0))
+    return q
+
+
+def udp_out(out, t0, t1):
+    return [(t, f) for t, f in out if t0 <= t < t1 and f[12:14] == b"\x86\xdd" and f[20] == 17]
+
+
+def nsec_of(msg):
+    """the NSEC records of a response: [(owner, class, ttl, next name, type bitmap bytes)]"""
+    qd, an, ns_, ar = struct.unpack_from(">HHHH", msg, 4)
+    o, recs = 12, []
+    for _ in range(qd):
+        _, o = dns_name(msg, o)
+        o += 4
+    for _ in range(an + ns_ + ar):
+        name, o = dns_name(msg, o)
+        typ, cls, ttl, rl = struct.unpack_from(">HHIH", msg, o)
+        o += 10
+        if typ == 47:
+            nxt, e = dns_name(msg, o)
+            recs.append((name, cls, ttl, nxt, msg[e:o + rl]))
+        o += rl
+    return recs
+
+
+def mdns_interop(binary):
+    """What real queriers (Avahi, systemd-resolved, python-zeroconf) rely on beyond the basic answers: a second query
+    inside lwIP's one-second multicast limit is answered once the second has passed; a unicast answer to a querier not
+    yet in the neighbour cache waits for its NA; a type <host>.local lacks gets an NSEC (RFC 6762 6.1), by multicast
+    or, for a legacy query (6.7), by unicast with the query's ID and question"""
+    ok = True
+    start = [(0, b"")] + [(t, b"") for t in range(5000, 4000001, 5000)]
+    tick = lambda t0, t1: [(t, b"") for t in range(t0, t1, 5000)]
+    mq = lambda payload, sport=5353: udp6(HOST_MAC, mcast_mac(MDNS_GRP), HOST_LL, MDNS_GRP, sport, 5353, payload)
+    # RFC 6762 6 limits each record to one multicast a second; lwIP limits the whole interface. A question about
+    # another record 200 ms after an answer is answered at once (20-120 ms); the same question again 200 ms after its
+    # answer only once that record's second has passed
+    q1 = mq(dns_msg(0, 0, [("_etherbone._udp.local", 12, False)]))
+    q2 = mq(dns_msg(0, 0, [("_litex._udp.local", 12, False)]))
+    out = run(binary, start + [(5000000, q1)] + tick(5005000, 5200000) + [(5200000, q2)] + tick(5205000, 7000000), True)
+    ans = [(t, dns_records(f[62:])) for t, f in udp_out(out, 5000000, 7000000) if f[62 + 2] & 0x80]
+    first = [t for t, rs_ in ans if any(n == "_etherbone._udp.local" and ty == 12 for n, ty, rd in rs_)]
+    second = [t for t, rs_ in ans if any(n == "_litex._udp.local" and ty == 12 for n, ty, rd in rs_)]
+    ok &= check("a question about another record inside lwIP's one-second interface limit is answered at once",
+                first and second and first[0] < 5200000 and 5200000 + 20000 <= second[0] <= 5200000 + 125000,
+                (first, second))
+    # the reverse name (34 labels) of an address 200 ms after the AAAA answer: answered at once too
+    rq = mq(dns_msg(0, 0, [(".".join("%x" % (b >> s & 15) for b in ULA1[::-1] for s in (0, 4)) + ".ip6.arpa", 12,
+                            False)]))
+    aaaa = mq(dns_msg(0, 0, [(HOST + ".local", 28, False)]))
+    out = run(binary, start + [(5000000, aaaa)] + tick(5005000, 5200000) + [(5200000, rq)] + tick(5205000, 6500000),
+              True)
+    rev = [t for t, f in udp_out(out, 5200000, 6500000) if f[62 + 2] & 0x80 and
+           any(n.endswith(".ip6.arpa") and ty == 12 for n, ty, rd in dns_records(f[62:]))]
+    ok &= check("a reverse-name question 200 ms after the AAAA answer is answered at once", rev and rev[0] < 5330000,
+                rev)
+    t1 = first[0] if first else 5100000
+    out = run(binary, start + [(5000000, q1)] + tick(5005000, t1 + 200000) + [(t1 + 200000, q1)] +
+              tick(t1 + 205000, 7000000), True)
+    ans = [t for t, f in udp_out(out, 5000000, 7000000) if f[62 + 2] & 0x80 and
+           any(n == "_etherbone._udp.local" and ty == 12 for n, ty, rd in dns_records(f[62:]))]
+    ok &= check("the same question again inside its record's second is answered once the second has passed",
+                len(ans) == 2 and ans[1] >= ans[0] + 1000000 and ans[1] < ans[0] + 1200000, ans)
+    # legacy unicast query from a host lwIP has not resolved: NS, then the answer as soon as the NA arrives (lwIP keeps
+    # one packet per unresolved neighbour even with LWIP_ND6_QUEUEING 0)
+    lq = mq(dns_msg(0x1234, 0, [(HOST + ".local", 28, False)]), sport=40000)
+    nah = icmp6(HOST_MAC, MAC, HOST_LL, LL, struct.pack(">BBHB3x", 136, 0, 0, 0x60) + HOST_LL + b"\x02\x01" + HOST_MAC)
+    out = run(binary, start + [(5000000, lq)] + tick(5005000, 5020000) + [(5020000, nah)] + tick(5025000, 5300000), True)
+    nss = [t for t, f in out if t >= 5000000 and icmp_type(f) == 135 and f[62:78] == HOST_LL]
+    rep = [(t, f) for t, f in udp_out(out, 5000000, 5300000) if f[38:54] == HOST_LL and f[56:58] == b"\x9c\x40"]
+    m = rep[0][1][62:] if rep else b"\0" * 12
+    recs = dns_records(m) if rep else []
+    ok &= check("legacy unicast query from an unresolved host: NS, then the answer (ID, question, TTL 10) after the NA",
+                nss and rep and rep[0][0] >= 5020000 and struct.unpack_from(">HHH", m) == (0x1234, 0x8400, 1) and
+                {rd for n, ty, rd in recs if ty == 28} >= {ULA1, LL} and
+                all(struct.unpack_from(">I", m, m.find(rd) - 6)[0] == 10 for n, ty, rd in recs if ty == 28),
+                (nss, [(t, f.hex()) for t, f in rep]))
+    # A for <host>.local (no IPv4 in this build): NSEC naming AAAA only, multicast with cache flush, TTL 120
+    aq = mq(dns_msg(0, 0, [(HOST + ".local", 1, False)]))
+    out = run(binary, start + [(5000000, aq)] + tick(5005000, 5300000), True)
+    ns_m = [(f[38:54], nsec_of(f[62:])) for t, f in udp_out(out, 5000000, 5300000)]
+    want = [(HOST + ".local", 0x8001, 120, HOST + ".local", b"\x00\x04\x00\x00\x00\x08")]
+    ok &= check("A query for <host>.local -> multicast NSEC (AAAA only, no NSEC bit, cache flush, TTL 120)",
+                (MDNS_GRP, want) in ns_m, ns_m)
+    laq = mq(dns_msg(0x4321, 0, [(HOST + ".local", 1, False)]), sport=40001)
+    out = run(binary, start + [(5000000, ns(ULA1)), (5000100, laq)] + tick(5005000, 5300000), True)
+    ns_u = [(f[38:54], f[56:58], f[62:68], nsec_of(f[62:])) for t, f in udp_out(out, 5000000, 5300000)]
+    want = [(HOST + ".local", 1, 10, HOST + ".local", b"\x00\x04\x00\x00\x00\x08")]
+    ok &= check("legacy A query -> unicast NSEC with the query's ID and question, TTL 10, no cache flush",
+                (HOST_LL, b"\x9c\x41", struct.pack(">HHH", 0x4321, 0x8400, 1), want) in ns_u, ns_u)
+    return ok
+
+
 def main():
     binary, mdns = sys.argv[1], "--mdns" in sys.argv
     ok = True
@@ -254,6 +354,8 @@ def main():
                                                                      for p, h in srv), (ptr, srv))
         ok &= check("mDNS answers to ff02::fb from the link-local, hop limit 255",
                     all(f[21] == 255 and f[22:38] == LL for t, f, m in ms))
+    if mdns:
+        ok &= mdns_interop(binary)
     print("ALL PASS" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

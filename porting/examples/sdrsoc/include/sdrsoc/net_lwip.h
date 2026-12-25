@@ -12,8 +12,12 @@ struct netl_stats {
     uint32_t rx_frames, rx_lwip, rx_fabric, rx_ignored, rx_bad, rs_seen, ra_sent, tx_frames, tx_busy, tx_drop;
     /* MG_NET_MDNS: probes and announcements split into one packet per record set (mdns_split), the packets sent one
      * per netl_poll call (mdns_chunks), and messages sent whole because the chunk queue had no room (mdns_whole);
-     * mdns_tx_err: a probe / announcement packet lwIP could not build or send (ERR_MEM: heap too small), retried */
-    uint32_t mdns_split, mdns_chunks, mdns_whole, mdns_tx_err;
+     * mdns_tx_err: a probe / announcement packet lwIP could not build or send (ERR_MEM: heap too small), retried;
+     * queries lwIP would have dropped inside its one-second multicast limit: passed at once because none of their
+     * records went out in the last second (mdns_early), else held (mdns_held) and handed to lwIP once the records'
+     * second passed (mdns_replayed), or dropped because every hold slot was taken (mdns_hold_full); NSEC answers sent
+     * for a type <host>.local lacks (mdns_nsec). net_lwip.c, "Two gaps in lwIP 2.2.1's responder" */
+    uint32_t mdns_split, mdns_chunks, mdns_whole, mdns_tx_err, mdns_early, mdns_held, mdns_replayed, mdns_hold_full, mdns_nsec;
 };
 extern struct netl_stats netl_stats;
 
