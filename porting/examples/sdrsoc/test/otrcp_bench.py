@@ -7,7 +7,7 @@ interrupts masked inside those events (what a BLE interrupt would wait for there
 
 Cycle model: rv32sim's stated Minerva-like penalties (an assumption about VexRiscv, not a measurement of it); add the
 core's interrupt entry (77 clocks warm, measured on the SoC) to any ISR figure. 120 MHz."""
-import os, random, struct, sys
+import itertools, os, random, struct, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 from rv32sim import Sim, cycles  # noqa: E402
@@ -63,6 +63,7 @@ CMD_RESET, CMD_GET, CMD_SET = 1, 2, 3
 P_STATUS, P_PROTO, P_PHY_EN, P_CHAN, P_PANID, P_RAW_EN, P_STREAM_RAW = 0, 1, 0x20, 0x21, 0x36, 0x37, 0x71
 P_MAC_KEY, P_MAC_FCNT, P_ENH_PROBING = 0x800, 0x801, 0x803
 P_EXT_ADDR, P_SADDR = 0x34, 0x35
+P_TX_POWER, P_CHAN_MAX_POWER = 0x25, 0x2B
 
 # ---- IO model ----------------------------------------------------------------------------------------------------
 class Dev:
@@ -71,6 +72,7 @@ class Dev:
         self.irq_en = 0; self.cmp = 0; self.cmp_en = 0
         self.smbx_rx = bytearray(); self.smbx_tx = bytearray(); self.eops = 0
         self.ring = []; self.ev = []; self.cmds = []; self.own = 0; self.ctrl = 0; self.flags2 = 0
+        self.rxgain = None; self.ed_live = None; self.ed_reads = 0
     def us(self, st): return self.base + cycles(st) // MHZ
     def rd(self, off, st):
         if off == 0x0000: return self.pend()
@@ -97,7 +99,11 @@ class Dev:
         if off == 0x9044: return (0x80000000 if self.ev else 0) | len(self.ev) << 16
         if off == 0x9060: return (self.us(st) + 0xFFF00000) & 0xFFFFFFFF
         if off == 0x9064: return (self.us(st) + 0xFFF00000) >> 32
+        if off in (0x9080, 0x9084, 0x9088) and self.ed_live is not None:
+            self.ed_reads += 1
+            return self.ed_live * 0x01010101
         if off in (0x9080, 0x9084, 0x9088, 0x9090, 0x9094, 0x9098): return 0x0A0A0A0A
+        if off == 0x9120: return 0 if self.rxgain is None else 0x80000000 | self.rxgain
         if off == 0x90C0: return self.own
         if off == 0x9100: return 0
         if off == 0x9124: return self.flags2
@@ -276,7 +282,7 @@ def main_ztx(elf):
     s = Sim(elf, mmio=dev)
     assert call(s, dev, "bench_init")["ret"] == 1
     path(s, dev, "init", 0)
-    tid = iter(range(1, 15))
+    tid = itertools.cycle(range(1, 15))           # Spinel TIDs 1-15
     def req(*fr, what):
         dev.smbx_rx += hdlc(spinel(next(tid), *fr))
         return path(s, dev, what, IRQ_SRX)
@@ -315,6 +321,23 @@ def main_ztx(elf):
     want = max(0, min(24, (195 * 16 + rq4 * 10 - (20 + (-70)) * 160 + 80) // 160))
     assert would == want, ("the rule disagrees with the host's", would, want, rq4 / 16)
     assert 3 <= would <= 20, ("the bench's peer should sit inside the rule's range", would, rq4 / 16)
+    # OpenThread's ceilings (PHY_TX_POWER, PHY_CHAN_MAX_POWER per channel): the lower one holds the frame and the ACK
+    # table at >= ceil(P_full - ceiling) dB in observe too; 127 removes a channel's maximum; channels outside 11-26 refused
+    req(CMD_SET, P_TX_POWER, struct.pack("<b", 20), what="PHY_TX_POWER 20 (above P_full: no ceiling)")
+    assert tx("observe, tx power 20: unicast") == 0
+    dev.cmds.clear()
+    req(CMD_SET, P_CHAN_MAX_POWER, bytes([13]) + struct.pack("<b", 10), what="PHY_CHAN_MAX_POWER ch13 10 dBm")
+    assert [(w >> 8) & 0xFF for w in dev.cmds if w >> 24 == CMD_ZTXPWR] == [10] * 64, "ACK table at the ceiling"
+    att_ceil = tx("observe, ch13 max 10 dBm: unicast")
+    assert att_ceil == 10, att_ceil
+    req(CMD_SET, P_TX_POWER, struct.pack("<b", 5), what="PHY_TX_POWER 5 (lower than the channel's maximum)")
+    assert tx("observe, tx power 5: unicast") == 15
+    req(CMD_SET, P_TX_POWER, struct.pack("<b", 20), what="PHY_TX_POWER 20 again")
+    req(CMD_SET, P_CHAN_MAX_POWER, bytes([27, 0]), what="PHY_CHAN_MAX_POWER ch27 (refused)")
+    dev.cmds.clear()
+    req(CMD_SET, P_CHAN_MAX_POWER, bytes([13, 127]), what="PHY_CHAN_MAX_POWER ch13 removed")
+    assert [(w >> 8) & 0xFF for w in dev.cmds if w >> 24 == CMD_ZTXPWR] == [0] * 64, "ceiling gone"
+    assert tx("observe, no ceiling again: unicast") == 0
     # APPLY with the built-in P_full: the same attenuation goes on the air, and the ACK table is rewritten at once
     st, r = rxcal(s, dev, block23() + struct.pack("<Bh", 1, PFULL_BUILTIN))
     v = tx_part(r)
@@ -341,13 +364,75 @@ def main_ztx(elf):
     att_obs = tx("observe again: unicast")
     assert last_acks == [0] * 64, last_acks
     v = tx_part(rxcal(s, dev)[1])
-    assert att_obs == 0 and v[4] == 4 and v[5] == 4 and v[6] == 2, (att_obs, v)
+    assert att_obs == 0 and v[4] == 8 and v[5] == 8 and v[6] == 2, (att_obs, v)   # 4 of the frames were the ceiling's
     # defaults (0xFF): observe, built-in P_full
     v = tx_part(rxcal(s, dev, b"\xff")[1])
     assert v[1] == 0 and v[3] == 195 and not v[2] & 4, v
+    print("ceilings in observe: ch13 max power 10 dBm -> %d dB, tx power 5 dBm -> 15 dB, removed -> 0" % att_ceil)
     print("transmit power rule: observe -> full scale (would %d dB), apply -> %d dB, P_full -3 dB -> %d dB, observe -> 0; "
           "ACK table: %d entries rewritten on apply (first nonzero entry %s); 23-byte set keeps the mode; defaults observe"
           % (would, att_apply, att_low, len(acks), next((k for k, a in enumerate(acks) if a), None)))
+
+# ---- the CCA clamp against the receive gain (cfg 25): the floor is referred to the input ---------------------------
+def ed_floor_code(gain):
+    """The energy code of an idle channel at receive gain `gain` with the noise floor constant at the input, -62.8 dBm
+    on ch13 (the 25 Dec measurement at gain 40, 10th percentile of 1500 band reports): the built-in scale reads
+    0.376 x code + off + 34 - (gain - 40) dBm, the tilt cancels per slot, so code = (7.5 + gain - 40) / 0.376."""
+    return int(round((7.5 + gain - 40) / 0.376))
+
+def main_cca(elf):
+    """Gain 40 -> 45 with the floor constant at the input: the clamp's code must rise with the gain (about 2.66 codes
+    per dB) while the floor in dBm stays put, first on the block's model floor, then on the floor the port measures on
+    the energy registers. Before 25 Dec the model floor fell 1 dB per gain step, so the clamp code stayed at 27 and at
+    gain 45 sat 5 codes under the real floor (code 33): every CCA busy."""
+    dev = Dev(); dev.zthread = False
+    s = Sim(elf, mmio=dev)
+    assert call(s, dev, "bench_init")["ret"] == 1
+    path(s, dev, "init", 0)
+    tid = itertools.cycle(range(1, 15))
+    def req(*fr):
+        dev.smbx_rx += hdlc(spinel(next(tid), *fr)); return path(s, dev, "cca", IRQ_SRX)
+    for fr in ((CMD_RESET,), (CMD_SET, P_PHY_EN, b"\x01"), (CMD_SET, P_CHAN, b"\x0d"), (CMD_SET, P_RAW_EN, b"\x01")):
+        req(*fr)
+    def cca_code():
+        # a transmission: cfg 25 is (re)derived before every frame on any firmware (firmware before 25 Dec only then)
+        mpdu = struct.pack("<HBHHH", 0x8841, 3, 0x1234, 0xFFFF, 0x5401) + bytes(4)
+        psdu = mpdu + ieee_fcs(mpdu)
+        req(CMD_SET, P_STREAM_RAW, struct.pack("<H", len(psdu)) + psdu + bytes([13, 4, 3, 1, 0, 0, 0]) + bytes(8) + bytes([13, 0x7F]))
+        dev.ev.append(60 << 26 | 2 << 24 | 0 << 16 | 9 << 8 | 3)
+        path(s, dev, "result", IRQ_EV)
+        w = [x & 0xFF for x in dev.cmds if x >> 24 == 0x10 and (x >> 16) & 0xFF == 25]
+        return w[-1] if w else None
+    def ticks(n):
+        for _ in range(n):
+            r0 = dev.ed_reads
+            for _ in range(40):                    # fire timers until the floor sampler has run once (none before 25 Dec)
+                if dev.ed_reads != r0: break
+                dev.base = max(dev.base, dev.cmp + 1)
+                call(s, dev, "bench_timer_isr"); path(s, dev, "tick", 0)
+    out = {}
+    for g in (40, 45):
+        dev.rxgain = g; dev.ed_live = ed_floor_code(g)
+        ticks(1)                                   # one sample: fewer than FLOOR_MIN_N, the model floor holds
+        out["model", g] = cca_code()
+    dev.rxgain = 40; dev.ed_live = ed_floor_code(40)
+    ticks(25)
+    out["measured", 40] = cca_code()
+    dev.rxgain = 45; dev.ed_live = ed_floor_code(45)
+    ticks(1)                                       # the gain step: re-derived at once on the samples' dBm (all gains)
+    out["measured-step", 45] = cca_code()
+    ticks(24)
+    out["measured", 45] = cca_code()
+    floor = {g: ed_floor_code(g) for g in (40, 45)}
+    print("CCA clamp (cfg 25) vs receive gain, OT threshold -75 dBm, real floor -62.8 dBm (energy code %d at 40, %d at 45):"
+          % (floor[40], floor[45]))
+    print("  model floor -66 dBm: code %s at gain 40, %s at gain 45; measured floor: %s at 40, %s at 45 (%s right after the step)"
+          % (out["model", 40], out["model", 45], out["measured", 40], out["measured", 45], out["measured-step", 45]))
+    m40, m45 = out["model", 40], out["model", 45]
+    assert m45 - m40 in (13, 14), ("model clamp follows the gain 5 dB = 13.3 codes", m40, m45)
+    assert out["measured", 40] >= floor[40] + 15 and out["measured", 45] >= floor[45] + 15, ("~6 dB = 16 codes over the floor (whole-dBm target)", out)
+    assert out["measured", 45] - out["measured", 40] in (13, 14), out
+    assert abs(out["measured-step", 45] - out["measured", 45]) <= 1, out
 
 if __name__ == "__main__":
     main(sys.argv[1])
@@ -355,3 +440,5 @@ if __name__ == "__main__":
     main(sys.argv[1], zthread=True)
     print("\n-- with the transmit scale (FLAGS2 [9]): the power rule's two modes --")
     main_ztx(sys.argv[1])
+    print("\n-- the CCA clamp against the receive gain --")
+    main_cca(sys.argv[1])

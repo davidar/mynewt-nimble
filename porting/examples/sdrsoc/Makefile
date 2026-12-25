@@ -225,7 +225,7 @@ lonotice-air:
 # $(OUT)/otrcp-libs-rv32 and -native; the firmware links them with NimBLE, the platform layer and main.c's joint loop.
 OT_SRC        ?=
 OTRCP         := $(EX)/otrcp
-OTRCP_SRC     := $(OTRCP)/src/system.c $(OTRCP)/src/radio.c
+OTRCP_SRC     := $(OTRCP)/src/system.c $(OTRCP)/src/radio.c $(OTRCP)/src/diag.c
 OT_LIBS        = $(addprefix $(OUT)/otrcp-libs-$(1)/ot/,src/ncp/libopenthread-rcp.a src/core/libopenthread-radio.a \
 	src/lib/spinel/libopenthread-spinel-rcp.a src/lib/hdlc/libopenthread-hdlc.a third_party/mbedtls/repo/library/libmbedcrypto.a)
 OT_INC         = -I$(OTRCP)/include -I$(OT_SRC)/include -I$(OT_SRC)/examples/platforms $(if $(OTRCP_EUI64),-DOTRCP_EUI64=$(OTRCP_EUI64))

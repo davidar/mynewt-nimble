@@ -66,8 +66,13 @@ static int dbm_plus(int dbm, int32_t q8)
     return v < -127 ? -127 : v > 0 ? 0 : (int)v;
 }
 
-int mg_rxcal_sens_dbm(void) { return dbm_plus(g_mg_rxcal.sens_dbm, mg_rxcal_delta_q8()); }
-int mg_rxcal_floor_dbm(void) { return dbm_plus(g_mg_rxcal.floor_dbm, mg_rxcal_delta_q8()); }
+/* The floor and the sensitivity are referred to the receiver's INPUT: thermal noise + the over-the-air noise figure,
+ * constant over the receive gain (the gain moves the scale the codes are read on, not the noise at the antenna). Until
+ * 25 Dec 2026 they moved with the scale motion like the RSSI tables, so at gain 45 the CCA clamp built on the floor fell
+ * 5 dB onto the real floor and every CCA read busy (a host-side RCP had the same bug). The block's values
+ * hold at any gain; the motion only converts them into codes (radio.c cca_apply). */
+int mg_rxcal_sens_dbm(void) { return dbm_plus(g_mg_rxcal.sens_dbm, 0); }
+int mg_rxcal_floor_dbm(void) { return dbm_plus(g_mg_rxcal.floor_dbm, 0); }
 
 static int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | p[1] << 8); }
 static void put16(uint8_t *p, int32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }

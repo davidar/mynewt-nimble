@@ -85,11 +85,20 @@ static bool promisc, src_enabled;
 /* OpenThread's transmit power: a ceiling once OpenThread sets one (tx_power_set); until then full scale */
 static int8_t tx_power = (MG_ZTX_FULL_DEFAULT_DBM_X10 + 9) / 10, cca_thresh = -75;
 static bool tx_power_set;
+/* OpenThread's per-channel maximum (otPlatRadioSetChannelMaxTransmitPower / ...TargetPower), dBm, channels 11-26;
+ * OT_RADIO_POWER_INVALID (127) = none. The lower of it and tx_power is the ceiling (ztx_cap). */
+#define CH_VALID_MIN 11
+#define CH_VALID_MAX 26
+static int8_t chan_max[CH_VALID_MAX - CH_VALID_MIN + 1] = {
+    OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID,
+    OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID,
+    OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID,
+    OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID, OT_RADIO_POWER_INVALID};
 static uint16_t pan = 0xFFFF, short_addr = 0xFFFE;
 static uint8_t ext_addr[8];           /* as OpenThread gives it: m8[0] is the first byte on air */
-static uint16_t src_short[SRC_ENTRIES + 1];
-static uint8_t src_ext[SRC_ENTRIES + 1][8];
-static uint8_t n_short, n_ext;        /* SRC_ENTRIES + 1 = overflow: pend-all */
+static uint16_t src_short[SRC_ENTRIES];
+static uint8_t src_ext[SRC_ENTRIES][8];
+static uint8_t n_short, n_ext;
 static int16_t cfg_cache[32];         /* -1 = unknown */
 static uint32_t flags2;               /* the image's feature word (X_OTR_FLAGS2): 0 on images without the register */
 static bool zt_on;                    /* the Thread block is in the build (CAPS [7]) */
@@ -134,7 +143,7 @@ static void cfg(unsigned n, uint8_t v)
     cmd((CMD_CFG << 24) | (n << 16) | v);
 }
 
-static bool pend_all(void) { return !src_enabled || n_short > SRC_ENTRIES || n_ext > SRC_ENTRIES; }
+static bool pend_all(void) { return !src_enabled; }
 static void cfg_mac(bool csma) { cfg(CFG_MAC, CFG_MAC_BASE | (csma ? 1u : 0u) | (pend_all() ? 2u : 0u)); }
 static void update_ack(void) { cfg(CFG_ACK, (state != OT_RADIO_STATE_DISABLED && !promisc) ? 1 : 0); }
 
@@ -184,12 +193,100 @@ static int8_t code_dbm(uint32_t code, uint8_t ch) { return code_dbm_z(code, ch, 
  * calibration and channel, clamped to CCA_FLOOR_MARGIN_DB above the noise floor (the block's channel-13 floor at the
  * live gain, tilted per channel like the built-in offsets): taken literally, a threshold under the floor makes every
  * CCA busy. Re-done before each transmission when any input changed. */
+/* ---- measured floor: the energy registers' idle level per slot -------------------------------------------------------
+ * Every FLOOR_SAMPLE_US the port reads ED_LIVE of all 11 slots (not while it transmits or the LO is away), converts
+ * each code to dBm with the calibration in force at that moment (so the value is referred to the input and survives a
+ * gain step) and keeps the last FLOOR_N per slot with the gain they were taken at. The floor is the FLOOR_PCTL quantile
+ * of the samples at the current gain (all samples while fewer than FLOOR_MIN_N are at it), once FLOOR_MIN_N exist: the
+ * same rule as a host-side RCP's band-report floor (10th percentile over 60 s), here on the
+ * CCA's own measure. Until then the block's model floor holds. cfg 25 is re-derived at every sample tick (gain steps,
+ * floor moves), not only before a transmission. */
+#define FLOOR_SAMPLE_US 1000000u
+#define FLOOR_N 60                    /* 60 s of samples */
+#define FLOOR_MIN_N 20
+#define FLOOR_PCTL_X100 10
+static struct hal_timer floor_timer;
+static volatile uint8_t floor_fired;
+static int16_t floor_s100[N_SLOTS][FLOOR_N];   /* dBm x 100, input-referred, calibration applied */
+static uint8_t floor_gain[FLOOR_N];             /* the live gain at each sample (0xFF unknown) */
+static uint8_t floor_n, floor_w;
+static int16_t floor_meas100[N_SLOTS];
+static uint32_t floor_total, floor_at[N_SLOTS];  /* samples taken; the sample count each slot's floor was computed at */
+static void floor_timer_cb(void *arg) { (void)arg; floor_fired = 1; otrcp_kick(); }
+
+/* one slot's measured floor (dBm x 100) into *out, false while too few samples; computed only when asked for and
+ * only once per new sample (a slot's quantile is an insertion sort of up to 60 values, ~50 us on the core: the
+ * transmit channel's slot is the one asked for, so the sampler's event stays short) */
+static bool floor_meas(unsigned k, int32_t *out)
+{
+    if (floor_at[k] == floor_total && floor_total) {
+        *out = floor_meas100[k];
+        return floor_meas100[k] != INT16_MIN;
+    }
+    floor_at[k] = floor_total;
+    floor_meas100[k] = INT16_MIN;
+    int g = mg_rxcal_live_gain();
+    uint8_t gk = g < 0 ? 0xFF : (uint8_t)g;
+    unsigned same = 0;
+    for (unsigned i = 0; i < floor_n; i++) {
+        same += floor_gain[i] == gk;
+    }
+    bool use_same = same >= FLOOR_MIN_N;
+    if ((use_same ? same : floor_n) < FLOOR_MIN_N) {
+        return false;
+    }
+    int16_t v[FLOOR_N];
+    unsigned m = 0;
+    for (unsigned i = 0; i < floor_n; i++) {
+        if (!use_same || floor_gain[i] == gk) {
+            int16_t x = floor_s100[k][i];
+            unsigned j = m++;
+            while (j > 0 && v[j - 1] > x) {
+                v[j] = v[j - 1];
+                j--;
+            }
+            v[j] = x;
+        }
+    }
+    floor_meas100[k] = v[FLOOR_PCTL_X100 * (m - 1) / 100];
+    *out = floor_meas100[k];
+    return true;
+}
+
+static void floor_sample(void)
+{
+    if (tx_state != TX_IDLE || lo_away()) {
+        return;                               /* our own transmission or another LO epoch is not the floor */
+    }
+    int g = mg_rxcal_live_gain();
+    for (unsigned k = 0; k < N_SLOTS; k++) {
+        uint8_t ch = (uint8_t)(CH_FIRST + k);
+        uint32_t c = ed_code(MG_X_OTR_ED_LIVE0, ch) & 0xFF;
+        int32_t l100 = c < 16 ? low100[c] : (int32_t)(376 * c / 10 + 2448);
+        floor_s100[k][floor_w] = (int16_t)(l100 + off100[k] - 2448 + 3400 + mg_rxcal_z_q8(ch) * 100 / 256);
+    }
+    floor_gain[floor_w] = g < 0 ? 0xFF : (uint8_t)g;
+    floor_w = (uint8_t)((floor_w + 1) % FLOOR_N);
+    if (floor_n < FLOOR_N) {
+        floor_n++;
+    }
+    floor_total++;
+    otrcp_stats.floor_samples++;
+}
+
 static struct { int16_t target; uint8_t ch; int32_t z_q8; bool valid; } cca_last;
 static void cca_apply(uint8_t ch)
 {
     int32_t z = mg_rxcal_z_q8(ch);
-    int32_t floor100 = 100 * (int32_t)g_mg_rxcal.floor_dbm + mg_rxcal_delta_q8() * 100 / 256 + off100[ch_index(ch)] -
-                       off100[13 - CH_FIRST];
+    /* the floor referred to the input: measured on this slot, else the block's channel-13 floor tilted per channel
+     * (constant over gain; the gain motion only moves the code it lands on, through z) */
+    int32_t floor100;
+    bool measured = floor_meas(ch_index(ch), &floor100);
+    if (!measured) {
+        floor100 = 100 * (int32_t)g_mg_rxcal.floor_dbm + off100[ch_index(ch)] - off100[13 - CH_FIRST];
+    } else {
+        otrcp_stats.floor_meas_dbm = (int8_t)(floor100 / 100);
+    }
     int32_t low = (floor100 + 100 * CCA_FLOOR_MARGIN_DB + (floor100 >= 0 ? 50 : -50)) / 100;
     int16_t target = (int16_t)(cca_thresh > low ? cca_thresh : low);
     if (cca_last.valid && cca_last.target == target && cca_last.ch == ch && cca_last.z_q8 == z) {
@@ -205,6 +302,7 @@ static void cca_apply(uint8_t ch)
     cca_last.valid = true;
     otrcp_stats.cca_code = (uint8_t)c;
     otrcp_stats.cca_dbm = (int8_t)target;
+    otrcp_stats.cca_floor_measured = measured;
     cfg(CFG_CCA_THRESH, (uint8_t)c);
 }
 
@@ -299,13 +397,18 @@ static unsigned ztx_rule(int32_t rssi_q4)
     return (unsigned)(a < 0 ? 0 : a > (int32_t)MG_ZTX_FLOOR_DB ? (int32_t)MG_ZTX_FLOOR_DB : a);
 }
 
-/* OpenThread's ceiling as an attenuation: ceil(P_full - power); 0 until OpenThread sets a power */
-static unsigned ztx_cap(void)
+/* OpenThread's ceiling on a channel as an attenuation: ceil(P_full - ceiling), the ceiling being the lower of its
+ * transmit power (once it sets one) and the channel's maximum power (once it sets one); 0 without either */
+static unsigned ztx_cap(uint8_t ch)
 {
-    if (!tx_power_set) {
+    int32_t ceil_dbm = tx_power_set ? tx_power : OT_RADIO_POWER_INVALID;
+    if (ch >= CH_VALID_MIN && ch <= CH_VALID_MAX && chan_max[ch - CH_VALID_MIN] < ceil_dbm) {
+        ceil_dbm = chan_max[ch - CH_VALID_MIN];
+    }
+    if (ceil_dbm >= OT_RADIO_POWER_INVALID) {
         return 0;
     }
-    int32_t a = -fdiv(-(mg_rxcal_p_full_x10() - 10 * (int32_t)tx_power), 10);
+    int32_t a = -fdiv(-(mg_rxcal_p_full_x10() - 10 * ceil_dbm), 10);
     return (unsigned)(a < 0 ? 0 : a > (int32_t)MG_ZTX_ATT_MAX ? (int32_t)MG_ZTX_ATT_MAX : a);
 }
 
@@ -374,7 +477,7 @@ static unsigned ztx_for_tx(const otRadioFrame *f)
         g_mg_ztx.applied++;
     }
     otrcp_stats.tx_att_rule = (uint8_t)att;
-    unsigned cap = ztx_cap();
+    unsigned cap = ztx_cap(f->mChannel);
     att = att > cap ? att : cap;
     otrcp_stats.tx_att_last = (uint8_t)att;
     return att;
@@ -401,7 +504,7 @@ static void ztx_ack_table(uint8_t ch)
     }
     ztx_seq_seen = g_mg_rxcal.seq;
     int32_t z = mg_rxcal_z_q8(ch), pf = mg_rxcal_p_full_x10();
-    unsigned cap = ztx_cap(), apply = mg_rxcal_tx_apply() ? 1u : 0u;
+    unsigned cap = ztx_cap(ch), apply = mg_rxcal_tx_apply() ? 1u : 0u;
     if (ztx_tab_last.valid && ztx_tab_last.cap == cap && ztx_tab_last.apply == apply &&
         (!apply || (ztx_tab_last.ch == ch && ztx_tab_last.z_q8 == z && ztx_tab_last.p_full == pf))) {
         return;
@@ -811,6 +914,10 @@ void otrcp_radio_init(void)
     hal_timer_set_cb(0, &tx_timer, tx_timer_cb, NULL);
     hal_timer_set_cb(0, &ed_timer, ed_timer_cb, NULL);
     hal_timer_set_cb(0, &held_timer, held_timer_cb, NULL);
+    hal_timer_set_cb(0, &floor_timer, floor_timer_cb, NULL);
+    floor_n = floor_w = 0;
+    floor_total = 0;
+    hal_timer_start(&floor_timer, FLOOR_SAMPLE_US);
     cfg(CFG_ACK, 0);
     cfg_mac(false);
     cmd((CMD_SRC_CLEAR << 24) | 3);
@@ -959,7 +1066,11 @@ void otPlatRadioSetPromiscuous(otInstance *aInstance, bool aEnable)
     update_ack();
 }
 
-/* ---- source match: the gateware's 8 + 8 entries; more than 8 of a kind = frame pending on every Data Request ------ */
+/* ---- source match: the gateware's 8 + 8 entries are the table ------------------------------------------------------
+ * As on any ot-rcp platform the table's size is what the radio holds: a ninth entry of a kind is refused with
+ * OT_ERROR_NO_BUFS (as OpenThread's soft source-match table does when full). OpenThread's SourceMatchController then
+ * disables source match, and with it off the gateware sets Frame Pending in every ACK to a Data Request (pend_all)
+ * until there is room again. An entry already present is accepted once (OpenThread never adds one twice). */
 static void write_short(unsigned k, bool valid)
 {
     cmd((CMD_SRC_SHORT << 24) | ((valid ? 1u : 0u) << 23) | (k << 16) | (valid ? src_short[k] : 0xFFFFu));
@@ -975,15 +1086,6 @@ static void write_ext(unsigned k, bool valid)
     }
 }
 
-static void rewrite_table(void)
-{
-    for (unsigned k = 0; k < SRC_ENTRIES; k++) {
-        write_short(k, n_short <= SRC_ENTRIES && k < n_short);
-        write_ext(k, n_ext <= SRC_ENTRIES && k < n_ext);
-    }
-    cfg_mac(tx_state != TX_IDLE && tx_frame.mInfo.mTxInfo.mCsmaCaEnabled);
-}
-
 void otPlatRadioEnableSrcMatch(otInstance *aInstance, bool aEnable)
 {
     (void)aInstance;
@@ -994,15 +1096,14 @@ void otPlatRadioEnableSrcMatch(otInstance *aInstance, bool aEnable)
 otError otPlatRadioAddSrcMatchShortEntry(otInstance *aInstance, otShortAddress aShortAddress)
 {
     (void)aInstance;
-    for (unsigned k = 0; k < n_short && k < SRC_ENTRIES; k++) {
+    for (unsigned k = 0; k < n_short; k++) {
         if (src_short[k] == aShortAddress) {
             return OT_ERROR_NONE;
         }
     }
     if (n_short >= SRC_ENTRIES) {
-        n_short = SRC_ENTRIES + 1;            /* overflow: pend-all until the list is cleared */
-        rewrite_table();
-        return OT_ERROR_NONE;
+        otrcp_stats.src_full++;
+        return OT_ERROR_NO_BUFS;
     }
     src_short[n_short] = aShortAddress;
     write_short(n_short++, true);
@@ -1012,15 +1113,14 @@ otError otPlatRadioAddSrcMatchShortEntry(otInstance *aInstance, otShortAddress a
 otError otPlatRadioAddSrcMatchExtEntry(otInstance *aInstance, const otExtAddress *aExtAddress)
 {
     (void)aInstance;
-    for (unsigned k = 0; k < n_ext && k < SRC_ENTRIES; k++) {
+    for (unsigned k = 0; k < n_ext; k++) {
         if (!memcmp(src_ext[k], aExtAddress->m8, 8)) {
             return OT_ERROR_NONE;
         }
     }
     if (n_ext >= SRC_ENTRIES) {
-        n_ext = SRC_ENTRIES + 1;
-        rewrite_table();
-        return OT_ERROR_NONE;
+        otrcp_stats.src_full++;
+        return OT_ERROR_NO_BUFS;
     }
     memcpy(src_ext[n_ext], aExtAddress->m8, 8);
     write_ext(n_ext++, true);
@@ -1030,9 +1130,6 @@ otError otPlatRadioAddSrcMatchExtEntry(otInstance *aInstance, const otExtAddress
 otError otPlatRadioClearSrcMatchShortEntry(otInstance *aInstance, otShortAddress aShortAddress)
 {
     (void)aInstance;
-    if (n_short > SRC_ENTRIES) {
-        return OT_ERROR_NONE;                 /* overflowed: stays pend-all until cleared */
-    }
     for (unsigned k = 0; k < n_short; k++) {
         if (src_short[k] == aShortAddress) {
             src_short[k] = src_short[--n_short];
@@ -1047,9 +1144,6 @@ otError otPlatRadioClearSrcMatchShortEntry(otInstance *aInstance, otShortAddress
 otError otPlatRadioClearSrcMatchExtEntry(otInstance *aInstance, const otExtAddress *aExtAddress)
 {
     (void)aInstance;
-    if (n_ext > SRC_ENTRIES) {
-        return OT_ERROR_NONE;
-    }
     for (unsigned k = 0; k < n_ext; k++) {
         if (!memcmp(src_ext[k], aExtAddress->m8, 8)) {
             memcpy(src_ext[k], src_ext[--n_ext], 8);
@@ -1084,6 +1178,71 @@ otError otPlatRadioSetTransmitPower(otInstance *aInstance, int8_t aPower)
     (void)aInstance;
     tx_power = aPower;                        /* the ceiling: att >= P_full - power on an image with the transmit scale */
     tx_power_set = true;
+    ztx_ack_table(channel);                   /* the automatic ACKs follow the new ceiling now */
+    return OT_ERROR_NONE;
+}
+
+/* PHY_CHAN_MAX_POWER: a per-channel maximum on top of the transmit power (OT_RADIO_POWER_INVALID removes it) */
+otError otPlatRadioSetChannelMaxTransmitPower(otInstance *aInstance, uint8_t aChannel, int8_t aMaxPower)
+{
+    (void)aInstance;
+    if (aChannel < CH_VALID_MIN || aChannel > CH_VALID_MAX) {
+        return OT_ERROR_INVALID_ARGS;
+    }
+    chan_max[aChannel - CH_VALID_MIN] = aMaxPower;
+    ztx_ack_table(channel);
+    return OT_ERROR_NONE;
+}
+
+/* PHY_CHAN_TARGET_POWER (0.01 dBm): without power calibration the same per-channel maximum, rounded down to whole dB
+ * (as OpenThread's simulation platform maps it); OT_RADIO_POWER_INVALID_IN_MBM removes it */
+otError otPlatRadioSetChannelTargetPower(otInstance *aInstance, uint8_t aChannel, int16_t aTargetPower)
+{
+    int32_t dbm;
+    if (aTargetPower == OT_RADIO_POWER_INVALID_IN_MBM) {
+        dbm = OT_RADIO_POWER_INVALID;
+    } else {
+        dbm = aTargetPower / 100 - ((aTargetPower < 0 && aTargetPower % 100 != 0) ? 1 : 0);
+        dbm = dbm < -128 ? -128 : dbm > OT_RADIO_POWER_INVALID - 1 ? OT_RADIO_POWER_INVALID - 1 : dbm;
+    }
+    return otPlatRadioSetChannelMaxTransmitPower(aInstance, aChannel, (int8_t)dbm);
+}
+
+/* PHY_FEM_LNA_GAIN and PHY_REGION_CODE: kept and read back, as OpenThread's simulation platform and the host-side RCP do
+ * (no front-end module on this board: the LNA gain changes nothing here; the receive scale is the 0xFFF4 calibration
+ * block's. The region code is only reached by a host without a product configuration file: otbr with one keeps the
+ * region itself and sends per-channel maximum powers instead) */
+static int8_t fem_lna_gain;
+static uint16_t region_code;
+
+otError otPlatRadioGetFemLnaGain(otInstance *aInstance, int8_t *aGain)
+{
+    (void)aInstance;
+    *aGain = fem_lna_gain;
+    return OT_ERROR_NONE;
+}
+
+otError otPlatRadioSetFemLnaGain(otInstance *aInstance, int8_t aGain)
+{
+    (void)aInstance;
+    fem_lna_gain = aGain;
+    return OT_ERROR_NONE;
+}
+
+otError otPlatRadioSetRegion(otInstance *aInstance, uint16_t aRegionCode)
+{
+    (void)aInstance;
+    region_code = aRegionCode;
+    return OT_ERROR_NONE;
+}
+
+otError otPlatRadioGetRegion(otInstance *aInstance, uint16_t *aRegionCode)
+{
+    (void)aInstance;
+    if (aRegionCode == NULL) {
+        return OT_ERROR_INVALID_ARGS;
+    }
+    *aRegionCode = region_code;
     return OT_ERROR_NONE;
 }
 otError otPlatRadioGetCcaEnergyDetectThreshold(otInstance *aInstance, int8_t *aThreshold)
@@ -1852,6 +2011,14 @@ void otrcp_radio_process(otInstance *aInstance)
         tx_finish(aInstance);
     }
     ed_process(aInstance);
+    if (floor_fired) {
+        floor_fired = 0;
+        hal_timer_start(&floor_timer, FLOOR_SAMPLE_US);
+        floor_sample();
+        if (tx_state == TX_IDLE && state != OT_RADIO_STATE_DISABLED && channel >= CH_FIRST) {
+            cca_apply(channel);               /* a gain step or a floor move: cfg 25 follows now, not at the next frame */
+        }
+    }
     if (zt_on) {
         held_expire(aInstance);
     }

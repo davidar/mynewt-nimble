@@ -12,8 +12,10 @@
  * What it changes:
  * - BLE: rssi_dbm in ble_phy.c adds delta (the 0xFFF1 line is taken as fitted at ref_gain);
  * - 802.15.4 (otrcp): frame RSSI, otPlatRadioGetRssi and energy scans add zoff + the channel's zch + delta to the
- *   built-in tables; otPlatRadioGetReceiveSensitivity is sens + delta; the CCA threshold converts on the same scale,
- *   clamped to CCA_FLOOR_MARGIN above the noise floor (floor + delta, tilted per channel like the tables).
+ *   built-in tables; otPlatRadioGetReceiveSensitivity is sens (referred to the input: no gain motion); the CCA
+ *   threshold converts on the same scale, clamped to CCA_FLOOR_MARGIN above the noise floor: the floor the port
+ *   measures on the energy registers (radio.c "measured floor") once it has enough samples, else the block's floor
+ *   (input-referred: constant over gain, tilted per channel like the tables).
  *
  * Defaults (nothing pushed) are the built-in scales: ref_gain 40, zoff 0, sensitivity -68 dBm, floor -66 dBm. On an
  * image without the gain register the live gain is unknown and delta is 0, so nothing changes until the host pushes.
@@ -55,8 +57,8 @@ struct mg_rxcal {
     int16_t delta_min_q8, delta_max_q8;     /* clamps of the gain motion, x 256 (min <= 0 <= max) */
     int16_t zoff_q8;                        /* dB added to the built-in 802.15.4 scale at ref_gain, x 256 */
     int8_t zch[MG_RXCAL_N_ZCH];             /* per 802.15.4 channel 11-21, dB on top of zoff */
-    int8_t floor_dbm;                       /* the receiver's noise floor on channel 13 at ref_gain, dBm */
-    int8_t sens_dbm;                        /* the weakest frame decoded, at ref_gain, dBm */
+    int8_t floor_dbm;                       /* the receiver's noise floor on channel 13, referred to the input, dBm */
+    int8_t sens_dbm;                        /* the weakest frame decoded, referred to the input, dBm */
     uint8_t tx_mode;                        /* MG_RXCAL_TX_APPLY or 0 (observe) */
     int16_t p_full_x10;                     /* dBm x 10, or MG_RXCAL_PFULL_BUILTIN */
     uint32_t sets;                          /* accepted set commands since boot */
@@ -86,7 +88,7 @@ int mg_rxcal_live_gain(void);
 int32_t mg_rxcal_delta_q8(void);
 /* dB x 256 to add to the built-in 802.15.4 scale on channel ch (11-21; others count as 13): zoff + zch + delta */
 int32_t mg_rxcal_z_q8(unsigned ch);
-/* receive sensitivity and channel-13 noise floor at the live gain, dBm */
+/* receive sensitivity and channel-13 noise floor (input-referred: the same at every gain), dBm */
 int mg_rxcal_sens_dbm(void);
 int mg_rxcal_floor_dbm(void);
 

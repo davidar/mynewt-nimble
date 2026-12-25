@@ -50,6 +50,11 @@ struct otrcp_stats {
     uint16_t sof_latency;             /* samples, SOF stamp after the end of the SFD, as chosen from X_OTR_FLAGS2 */
     uint64_t rx_last_ts;              /* the last good frame's end of SFD on the radio clock (us) */
     uint32_t rx_last_tmr;             /* ... and on the core's timer (MG_TMR_US), before the move onto the radio clock */
+    uint32_t src_full;                /* source-match entries refused (the table's 8 per kind were in use) */
+    uint32_t diag_cmds;               /* factory diag mode changes (otPlatDiagModeSet) */
+    uint32_t floor_samples;           /* energy-register floor samples taken (radio.c measured floor) */
+    int8_t floor_meas_dbm;            /* the measured channel-13 floor (dBm, input-referred), valid with cca_floor_measured */
+    bool cca_floor_measured;          /* the last cfg 25 was clamped on the measured floor (else the block's model) */
 };
 extern struct otrcp_stats otrcp_stats;
 #endif
