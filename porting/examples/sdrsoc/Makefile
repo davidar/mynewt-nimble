@@ -119,7 +119,7 @@ native: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c))
 $(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) $(INC) -c $< -o $@
-$(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+$(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) -Wno-format -c $< -o $@
 $(OUT)/native/sdrsoc-ll: $(NATIVE_OBJ) $(call LWIP_OBJ,native)
@@ -135,7 +135,7 @@ rv32: check-nimble $(OUT)/rv32/include/syscfg/syscfg.h
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32 $(OUT)/rv32/sdrsoc-ll.elf
 RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(RV_STR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o \
 	$(call LWIP_OBJ,rv32)
-$(OUT)/rv32/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+$(OUT)/rv32/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	$(RV)gcc $(RVFLAGS) $(CFLAGS_COMMON) -c $< -o $@
 $(OUT)/rv32/obj/%.o: %.c $(OUT)/rv32/include/syscfg/syscfg.h
@@ -154,7 +154,7 @@ $(if $(filter 1,$(LWIP)),$(if $(LWIP_SRC),,$(error LWIP=1 needs LWIP_SRC=<lwIP t
 lwip-host:
 	@test -n "$(LWIP_SRC)" -a "$(LWIP)" = 1 || { echo "lwip-host needs LWIP=1 LWIP_SRC=<lwIP tree>"; exit 1; }
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=lwip-host $(OUT)/lwip-host/lwip_host
-$(OUT)/lwip-host/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+$(OUT)/lwip-host/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	gcc -O1 -g -DMG_NATIVE $(LWIP_INC) $(LWIP_DEFS) -c $< -o $@
 $(OUT)/lwip-host/lwip_host: $(EX)/test/lwip_host.c $(EX)/src/net_lwip.c $(call LWIP_OBJ,lwip-host)
@@ -260,7 +260,7 @@ rv32-otrcp: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32-ot $(OUT)/rv32-ot/nimble-otrcp.elf
 RV_OT_OBJ = $(patsubst %.c,$(OUT)/rv32-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) $(RV_STR_SRC) arch/rv32/arch.c)) \
 	$(OUT)/rv32-ot/obj/start.o $(call LWIP_OBJ,rv32-ot)
-$(OUT)/rv32-ot/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
+$(OUT)/rv32-ot/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
 	@mkdir -p $(dir $@)
 	$(RV)gcc $(RVFLAGS) -DMG_OTRCP $(CFLAGS_COMMON) -c $< -o $@
 $(OUT)/rv32-ot/obj/%.o: %.c $(OUT)/rv32-ot/include/syscfg/syscfg.h

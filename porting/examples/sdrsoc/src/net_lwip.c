@@ -425,6 +425,8 @@ static void chunk_poll(void)
         chunk_head = (uint8_t)((chunk_head + 1u) % CHUNK_Q);
         chunk_n--;
         netl_stats.mdns_chunks++;
+    } else {
+        netl_stats.mdns_tx_err++;
     }
     /* a packet the transmitter could not take is tried again at the next call (lwIP counts nothing for it) */
 }

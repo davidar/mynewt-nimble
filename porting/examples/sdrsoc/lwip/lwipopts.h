@@ -54,7 +54,16 @@
 #define MEMP_NUM_MLD6_GROUP             4
 
 #define MEM_ALIGNMENT                   4
-#define MEM_SIZE                        3072    /* PBUF_RAM: replies and mDNS answers (<= MDNS_OUTPUT_PACKET_SIZE) */
+/* PBUF_RAM: replies (an echo reply is as long as its request) and, with mDNS, every outgoing mDNS packet (allocated
+ * at MDNS_OUTPUT_PACKET_SIZE) AND the responder's own state, which lwIP takes from this same heap: struct mdns_host
+ * (~280 B) plus one struct mdns_service per service (~420 B each, a 256-byte domain name inside). With 3072 bytes
+ * and the four services MDNS_MAX_SERVICES allows, the state left no room for a packet: every probe failed with
+ * ERR_MEM and the responder never spoke (found when Avahi heard nothing from a four-service build) */
+#ifdef MG_NET_MDNS
+#define MEM_SIZE                        (3072 + 320 + MDNS_MAX_SERVICES * 448)
+#else
+#define MEM_SIZE                        3072
+#endif
 #define PBUF_POOL_SIZE                  2       /* received frames: one at a time from the frame FIFO */
 #define PBUF_POOL_BUFSIZE               1520
 #define LWIP_STATS                      0

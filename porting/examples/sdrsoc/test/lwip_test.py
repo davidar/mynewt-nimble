@@ -20,7 +20,9 @@ ALL_NODES = bytes.fromhex("ff020000000000000000000000000001")
 ALL_ROUTERS = bytes.fromhex("ff020000000000000000000000000002")
 MDNS_GRP = bytes.fromhex("ff0200000000000000000000000000fb")
 DEBUG = False
-HOST, SERVICES = "board", "_etherbone._udp:60368 _hci._udp:5002"
+# as many services as lwipopts.h's MDNS_MAX_SERVICES (4), as the station's build has: lwIP takes every service's state
+# from the same heap as its outgoing packets, so a full table is the case that runs out of room
+HOST, SERVICES = "board", "_etherbone._udp:60368 _hci._udp:5002 _litex._udp:1234 _spinel._udp:5003"
 
 
 def ll_of(mac):
