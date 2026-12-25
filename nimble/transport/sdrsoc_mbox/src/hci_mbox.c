@@ -101,7 +101,7 @@ _Static_assert(2 + 4 + MG_TXPWR_REPLY_LEN <= MYNEWT_VAL(BLE_TRANSPORT_EVT_SIZE),
 static int vendor_cmd(struct ble_hci_cmd *cmd)
 {
     uint16_t op = cmd->opcode;      /* little-endian on both targets */
-    uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 99 */
+    uint8_t ret[MG_TXPWR_REPLY_LEN > MG_PHYSTAT_LEN ? MG_TXPWR_REPLY_LEN : MG_PHYSTAT_LEN + 1], nret = 0;   /* 0xFFF1 87, 0xFFF2 107 */
     _Static_assert(MG_RXCAL_REPLY_LEN <= sizeof(ret), "0xFFF4 reply longer than the reply buffer");
     if (op != MG_VS_SET_PUBLIC_ADDR && op != MG_VS_TXPWR && op != MG_VS_PHYSTAT && op != MG_VS_BUILD && op != MG_VS_RXCAL) {
         return 0;

@@ -86,7 +86,9 @@ r = cmd(4, 0x03); check("Read Local Supported Features", r[0] == 0, r[1:].hex())
 r = cmd(4, 0x09); check("Read BD_ADDR", r[0] == 0 and r[1:7] == TEST_ADDR[::-1], r[1:][::-1].hex(":"))
 r = cmd(8, 0x02); check("LE Read Buffer Size", r[0] == 0, f"ACL {r[1] | r[2] << 8} x {r[3]}")
 r = cmd(8, 0x03); check("LE Read Local Supported Features", r[0] == 0, r[1:].hex())
-r = cmd(8, 0x2F); check("LE Read Maximum Data Length", r[0] == 0, str(struct.unpack_from("<4H", r, 1)))
+r = cmd(8, 0x2F)    # page 7 is Aes128 here (no MG_SIM_AESCCM): no CCM engine, so the data length is capped at 128
+check("LE Read Maximum Data Length: 128 octets both ways without the CCM engine", r[0] == 0 and
+      struct.unpack_from("<4H", r, 1) == (128, 1136, 128, 1136), str(struct.unpack_from("<4H", r, 1)))
 r = cmd(8, 0x0F); check("LE Read Filter Accept List Size", r[0] == 0, str(r[1]))
 r = cmd(3, 0x01, bytes.fromhex("ffffffffffff1f00")); check("Set Event Mask", r[0] == 0)
 r = cmd(8, 0x01, bytes.fromhex("ff19000000000000")); check("LE Set Event Mask", r[0] == 0)
@@ -176,18 +178,19 @@ r = cmd(0x3F, VS_SET_TX_PWR, struct.pack("<b", 127)); check("VS Set TX Power def
 
 # 0xFFF2: PHY counters + T_IFS / CCM timing (mg_phystat.h). No connection here: frames sent, nothing encrypted.
 VS_PHYSTAT = 0x3F2
-PHYSTAT = "<B9I7H9Ii2HI"         # the original 51 bytes + the 48-byte connection-role block: 99
+PHYSTAT = "<B9I7H9Ii2H3I"        # the original 51 bytes + the 48-byte connection-role block + enc_defer, enc_reuse: 107
 NPS = 1 + struct.calcsize(PHYSTAT)
 r = cmd(0x3F, VS_PHYSTAT)
-check("phystat read: format 1, 99 bytes", r[0] == 0 and len(r) == NPS and r[1] == 1, r.hex())
-v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (0,) * 30
+check("phystat read: format 1, 107 bytes", r[0] == 0 and len(r) == NPS and r[1] == 1, r.hex())
+v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (0,) * 32
 check("phystat: frames sent, no MIC errors, no encrypted T_IFS reply, nothing encrypted yet",
       v[1] > 0 and v[5] == 0 and v[8] == 0 and v[9] == 0 and v[11] == 0xFFFF and v[13] == 0 and v[14] == 0
       and v[16] == 0, str(v))
-check("phystat role block: no connection, no notice skips, all zero", v[17:] == (0,) * 13, str(v[17:]))
+check("phystat role block: no connection, no notice skips, nothing held back or reused, all zero",
+      v[17:] == (0,) * 15, str(v[17:]))
 r = cmd(0x3F, VS_PHYSTAT, b"\x02"); check("phystat bad parameter refused", r[0] == 0x12, r.hex())
 r = cmd(0x3F, VS_PHYSTAT, b"\x01"); check("phystat read + clear", r[0] == 0 and len(r) == NPS)
-r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 30
+r = cmd(0x3F, VS_PHYSTAT); v = struct.unpack(PHYSTAT, r[1:]) if len(r) == NPS else (1,) * 32
 check("phystat cleared", v[1] == 0 and v[2] == 0 and v[7] == 0 and v[10] == 0xFFFF, str(v))
 
 # 0xFFF4: the receive calibration block (include/sdrsoc/rxcal.h). The plain native SoC has no page 9, so the gain

@@ -14,7 +14,8 @@
 #                 peripheral on our controller (peripheral role, encryption, privacy, supervision; needs bumble), then
 #                 link-layer encryption without pairing, key refresh, a MIC failure and the T_IFS budget of 251-byte
 #                 encrypted frames both ways under the simulator's CPU-time cost model, once on the AesCcm engine and
-#                 once on the C path (test/enc_air.py; alone: make enc-air), then
+#                 once on the C path (data length capped at 128), and on the C path with a slow AES block to check
+#                 the empty-PDU fallback (test/enc_air.py; alone: make enc-air), then
 #                 the radio-away notice (test/lonotice_air.py; alone: make lonotice-air)
 #   make otrcp-libs OT_SRC=<openthread tree>   OpenThread's RCP libraries for rv32 and for the host (otrcp/CMakeLists.txt)
 #   make native-otrcp OT_SRC=...  host build: NimBLE + OpenThread's RCP on the simulated SoC with an 802.15.4 model
@@ -208,11 +209,13 @@ air-test:
 	$(PYTHON) -I $(EX)/test/conn_air.py $(OUT)/native/sdrsoc-ll
 	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm engine
 	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm c
+	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm c --aes-ns 4000
 	$(PYTHON) -I $(EX)/test/lonotice_air.py $(OUT)/native/sdrsoc-ll
 
 enc-air:
 	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm engine
 	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm c
+	$(PYTHON) -I $(EX)/test/enc_air.py $(OUT)/native/sdrsoc-ll --ccm c --aes-ns 4000
 
 lonotice-air:
 	$(PYTHON) -I $(EX)/test/lonotice_air.py $(OUT)/native/sdrsoc-ll

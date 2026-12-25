@@ -14,14 +14,19 @@ under the simulator's CPU-time cost model (arch/native/sim.c, MG_SIM_COST).
      both hosts, the new session key on air, data after it
   4. a MIC failure: the coordinator flips a payload byte of one encrypted frame from the central; the peripheral's
      controller ends the link at once with 0x3D (MIC failure), the central sees a supervision timeout
-  5. T_IFS with long frames both ways: a burst of 240-byte writes against 240-byte notifications, so a 251-byte
+  5. T_IFS with long frames both ways: a burst of 240-byte writes against 240-byte notifications, so a full-length
      encrypted frame is answered with one at T_IFS; 0xFFF2's dec_max / enc_max / ifs_max_used_enc /
-     ifs_min_lead_enc / ifs_late_enc against the cost model's arithmetic
+     ifs_min_lead_enc / ifs_late_enc against the cost model's arithmetic. Full length is what the controller
+     supports: 247 octets with the engine, 128 on the C path (ble_phy_max_data_pdu_pyld; the hosts ask for 251)
 
-Run: python3 test/enc_air.py OUT/native/sdrsoc-ll --ccm engine|c [--no-cost] [trace-dir]
+Run: python3 test/enc_air.py OUT/native/sdrsoc-ll --ccm engine|c [--no-cost] [--aes-ns N] [trace-dir]
   --ccm engine  page 7 modelled as AesCcm (MG_SIM_AESCCM=1): the whole PDU in the engine (mg_ccm_pdu)
   --ccm c       page 7 as Aes128: CCM in C on the AES block (ccm_hw.c), one block per register round trip
   --no-cost     CPU time free (the old air simulator): checks the procedures only, phase 5's timing is skipped
+  --aes-ns N    the C path's AES block costs N ns instead of the measured 2410 (MG_SIM_COST_AES_NS): with N large
+                enough that 128 + 128 octets no longer fit, phase 5 checks the fallback instead: a new PDU whose
+                encryption would be late waits while an empty PDU goes out (0xFFF2 enc_defer), the link holds and
+                both bursts arrive
 The cost model's figures are the core's, measured on the Verilator SoC bench; this checks the driver's arithmetic and
 the LL's behaviour when a reply is late, not the core's timing. The authority for that stays the bench and 0xFFF2 on
 the board. (needs bumble and cryptography)"""
@@ -38,13 +43,15 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 argv = sys.argv[1:]
-CCM, COST, args = "engine", True, []
+CCM, COST, AES_NS_ARG, args = "engine", True, None, []
 while argv:
     a = argv.pop(0)
     if a == "--ccm":
         CCM = argv.pop(0)
     elif a == "--no-cost":
         COST = False
+    elif a == "--aes-ns":
+        AES_NS_ARG = int(argv.pop(0))
     else:
         args.append(a)
 exe = args[0]
@@ -58,8 +65,10 @@ CORE_MAP = bytes([0xFF, 0xFF, 0xFF, 0x07, 0x00])
 AA_ADV = 0x8E89BED6
 OP_PHYSTAT = 0xFFF2
 PHY_FIELDS = ("format tx_good tx_late rx_end rx_crc_err rx_mic_err wfr ifs_n ifs_enc_n ifs_late_enc ifs_min_lead "
-              "ifs_min_lead_enc ifs_max_used_enc dec_max dec_max_len enc_max enc_max_len").split()
-PHY_FMT = "<B9I7H"
+              "ifs_min_lead_enc ifs_max_used_enc dec_max dec_max_len enc_max enc_max_len "
+              "per_win per_hit per_empty per_deaf per_txwin per_ifs cen_ev cen_late per_err_n per_err_sum "
+              "per_win_max_us per_err_max lon_skip enc_defer enc_reuse").split()
+PHY_FMT = "<B9I7H9Ii2H3I"
 LTK1, RAND1, EDIV1 = bytes(range(0x40, 0x50)), bytes.fromhex("0102030405060708"), 0x1234
 LTK2, RAND2, EDIV2 = bytes(range(0x60, 0x70)), bytes.fromhex("1112131415161718"), 0xBEEF
 MTU, BIG = 243, 240                     # ATT 240 + 3, L2CAP + 4 = 247 = the controller's largest payload
@@ -67,6 +76,10 @@ LL_ENC_REQ, LL_ENC_RSP, LL_START_ENC_REQ, LL_START_ENC_RSP, LL_PAUSE_ENC_REQ, LL
 
 # the cost model's defaults (sim.c): RX_END path, engine call, AES block
 RX_NS, CCM_BASE_NS, CCM_BYTE_NS, AES_NS = 34200, 4000, 100, 2410
+if AES_NS_ARG is not None:
+    assert CCM == "c" and COST, "--aes-ns is for the C path with the cost model"
+    AES_NS = AES_NS_ARG
+PAY = 247 if CCM == "engine" else 128   # the longest payload the controller supports (receive and transmit)
 T_IFS_ARM_US = (150 * US - 245 - 87) / US          # EOF stamp -> latest BLE_AT (ble_phy_tx), 144.47 us
 
 
@@ -98,7 +111,7 @@ async def vs(dev, op, params=b""):
 
 async def phystat(dev, clear=False):
     raw = await vs(dev, OP_PHYSTAT, b"\x01" if clear else b"")
-    assert raw[0] == 0, raw.hex()
+    assert raw[0] == 0 and len(raw) >= 1 + struct.calcsize(PHY_FMT), raw.hex()
     return dict(zip(PHY_FIELDS, struct.unpack(PHY_FMT, raw[1:1 + struct.calcsize(PHY_FMT)])))
 
 
@@ -206,7 +219,9 @@ async def main():
     env = {"MG_SIM_AESCCM": "1"} if CCM == "engine" else {}
     if COST:
         env["MG_SIM_COST"] = "1"
-    print(f"CCM path: {CCM}; cost model: {'on' if COST else 'off'}")
+    if AES_NS_ARG is not None:
+        env["MG_SIM_COST_AES_NS"] = str(AES_NS_ARG)
+    print(f"CCM path: {CCM}; cost model: {'on' if COST else 'off'}; AES block {AES_NS} ns")
     na = air.add("central", dict(env, MG_SEED="1"))
     nb = air.add("peripheral", dict(env, MG_SEED="2"))
     await air.start()
@@ -220,6 +235,10 @@ async def main():
     B.host.long_term_key_provider = ltk_provider
     B.on("connection", b_conns.append)
     await vs(A, 0x2014, CORE_MAP)
+    for nm, dev in (("central", A), ("peripheral", B)):
+        mx = struct.unpack("<4H", (await vs(dev, 0x202F))[1:9])     # LE Read Maximum Data Length
+        want = (251, 2120, 247, 2088) if CCM == "engine" else (128, 1136, 128, 1136)
+        check(f"{nm}: LE Read Maximum Data Length {want}", mx == want, str(mx))
 
     # ---- 1. encryption without pairing: a fixed LTK through LE Enable Encryption ------------------------------
     conn, bc, c, mtu = await connect(air, A, B, b_conns)
@@ -240,19 +259,23 @@ async def main():
     await B.notify_subscribers(ch, w[::-1])
     await wait_for(lambda: notes[-1:] == [w[::-1]], 3)
     check("encrypted 240-byte notification from the peripheral", notes[-1:] == [w[::-1]])
-    longs = {s: sum(1 for f in air.frames[n1:] if f[1] == s and f[3] != AA_ADV and f[4][1] == 251)
+    longs = {s: sum(1 for f in air.frames[n1:] if f[1] == s and f[3] != AA_ADV and f[4][1] == PAY + 4)
              for s in ("central", "peripheral")}
-    check("251-byte encrypted LL PDUs on air both ways (247 payload + MIC)", longs["central"] >= 1 and longs["peripheral"] >= 1,
-          str(longs))
+    over = sum(1 for f in air.frames[n1:] if f[3] != AA_ADV and f[4][1] > PAY + 4)
+    check(f"{PAY + 4}-byte encrypted LL PDUs on air both ways ({PAY} payload + MIC), none longer",
+          longs["central"] >= 1 and longs["peripheral"] >= 1 and over == 0, f"{longs}, longer {over}")
     sa, sb = await phystat(A), await phystat(B)
     check("no MIC failures, no CRC errors", sa["rx_mic_err"] == sb["rx_mic_err"] == 0 and sa["rx_crc_err"] == sb["rx_crc_err"] == 0)
     if COST:
-        check("longest encrypt / decrypt on both ends was the 247-byte payload",
-              sa["enc_max_len"] == sb["dec_max_len"] == sb["enc_max_len"] == sa["dec_max_len"] == 247,
+        # The C path costs whole AES blocks, so a shorter fragment in the same
+        # block count (119 of 128) ties with the longest and may be the one kept.
+        lens = (sa["enc_max_len"], sa["dec_max_len"], sb["enc_max_len"], sb["dec_max_len"])
+        check(f"longest encrypt / decrypt on both ends cost the {PAY}-byte payload's time",
+              all(n <= PAY and abs(ccm_us(n) - ccm_us(PAY)) < 0.05 for n in lens),
               f"central enc {sa['enc_max_len']} dec {sa['dec_max_len']}, peripheral enc {sb['enc_max_len']} dec {sb['dec_max_len']}")
-        want = ccm_us(247)
+        want = ccm_us(PAY)
         for nm, s in (("central", sa), ("peripheral", sb)):
-            check(f"{nm}: enc_max / dec_max = the model's {want:.1f} us for 247 bytes",
+            check(f"{nm}: enc_max / dec_max = the model's {want:.1f} us for {PAY} bytes",
                   all(abs(s[k] / US - want) <= 0.1 for k in ("enc_max", "dec_max")),
                   f"enc {s['enc_max'] / US:.2f} us, dec {s['dec_max'] / US:.2f} us")
     else:
@@ -344,7 +367,7 @@ async def main():
         await wait_for(lambda: len(writes) - nw >= N and len(notes) - nn >= N or lost, 20)
         dt = (air.t_us() - t5) / 1000
         sa, sb = await phystat(A), await phystat(B)
-        pay = min(octets, 247)
+        pay = min(octets, PAY)
         both, fr = 0, air.frames[n5:]
         for i in range(1, len(fr)):     # a full-length encrypted frame answered with one 150 us after its end
             x, y = fr[i - 1], fr[i]
@@ -360,6 +383,8 @@ async def main():
         print(f"     {what} model: RX path {RX_NS / 1000:.1f} + decrypt {ccm_us(pay):.1f} + encrypt {ccm_us(pay):.1f} = "
               f"{model:.1f} us of {T_IFS_ARM_US:.1f}; {N} + {N} took {dt:.0f} ms; {pay}/{pay} exchanges at T_IFS on air: "
               f"{both}; delivered writes {len(writes) - nw}/{N} notes {len(notes) - nn}/{N}; link lost {lost}")
+        for nm, st in (("central", sa), ("peripheral", sb)):
+            print(f"     {what} {nm:10s} 0xFFF2: enc_defer {st['enc_defer']} enc_reuse {st['enc_reuse']}")
         return delivered, sa, sb, both, model
 
     def fits(what, delivered, sa, sb, both, model):
@@ -368,6 +393,8 @@ async def main():
         if not COST:
             return
         check(f"{what}: no encrypted reply late on either end", sa["ifs_late_enc"] == sb["ifs_late_enc"] == 0)
+        check(f"{what}: no PDU held back for time (enc_defer 0)", sa["enc_defer"] == sb["enc_defer"] == 0,
+              f"{sa['enc_defer']} / {sb['enc_defer']}")
         mu = max(sa["ifs_max_used_enc"], sb["ifs_max_used_enc"]) / US
         ml = min(sa["ifs_min_lead_enc"], sb["ifs_min_lead_enc"]) / US
         check(f"{what}: longest EOF -> encrypted reply armed = the model's {model:.1f} us (+ the push)",
@@ -375,26 +402,30 @@ async def main():
         check(f"{what}: T_IFS margin {T_IFS_ARM_US - model:.1f} us by the model, read back as the least lead",
               ml >= T_IFS_ARM_US - model - 3 and abs((mu + ml) - T_IFS_ARM_US) <= 1, f"min lead {ml:.1f} us")
 
-    if CCM == "engine" or not COST:
-        fits("251/251", *await burst(251, "251/251"))
+    if AES_NS_ARG is None or not COST:
+        # the hosts ask for 251; the controller grants what it supports (PAY): 247 with the engine, 128 on the C path
+        # (34.2 + 2 x 19 x 2.41 = 125.8 us by the model, 138.4 with the 10 % margin the cap is chosen with; 247 + 247
+        # would be about 203 us, so a long PDU answering a long one was late at every event and the link dropped)
+        r = await burst(251, f"{PAY}/{PAY}")
+        if COST:
+            check(f"model: {PAY}-byte payloads both ways fit before the arm deadline", r[4] <= T_IFS_ARM_US,
+                  f"{r[4]:.1f} us")
+        fits(f"{PAY}/{PAY}", *r)
     else:
-        # the C path: decrypt + encrypt of two 247-byte payloads cannot fit (about 203 us by the model); the most
-        # that fits both ways is 144 bytes (9 blocks: 34.2 + 2 x 21 x 2.41 = 135.4 us)
-        r = await burst(144, "144/144")
-        check("model: 144-byte payloads both ways fit before the arm deadline", r[4] <= T_IFS_ARM_US, f"{r[4]:.1f} us")
-        fits("144/144", *r)
-        delivered, sa, sb, both, model = await burst(251, "251/251")
-        check("model: decrypt + encrypt of 247 bytes do not fit before the arm deadline",
+        # the AES block made slow on purpose: 128 + 128 octets no longer fit, so a new long PDU answering a long one
+        # would be late. The PHY says so before the LL takes it off the queue (ble_phy_enc_tx_fits): an empty PDU
+        # acknowledges the peer, the PDU waits; resent PDUs reuse their ciphertext. The link holds, both bursts arrive.
+        delivered, sa, sb, both, model = await burst(251, f"{PAY}/{PAY} slow AES")
+        check(f"model: {PAY} + {PAY} octets at {AES_NS} ns per AES block do not fit before the arm deadline",
               model > T_IFS_ARM_US, f"{model:.1f} > {T_IFS_ARM_US:.1f} us")
-        late = sa["ifs_late_enc"] + sb["ifs_late_enc"]
-        check("251/251: encrypted replies refused as late (BLE_PHY_ERR_TX_LATE), none armed after the deadline",
-              late > 0 and both == 0 and max(sa["ifs_max_used_enc"], sb["ifs_max_used_enc"]) / US < T_IFS_ARM_US,
-              f"late {late}")
-        # KNOWN LIMIT (README "Encryption", OPEN_ITEMS): the late reply is the peripheral's queued long PDU again at
-        # every event (the central resends its unacknowledged one), so the central hears nothing and drops the
-        # link by supervision timeout. Checked as it is, so a fix shows up here.
-        check("251/251 on the C path: KNOWN LIMIT reproduced: every reply late, the central's supervision timeout "
-              "(0x08) ends the link", not delivered and lost == [0x08], f"lost {lost}")
+        check("slow AES: burst delivered both ways, link up (no supervision timeout)", delivered and not lost,
+              f"lost {lost}")
+        defer = sa["enc_defer"] + sb["enc_defer"]
+        check("slow AES: new PDUs held back with an empty PDU sent instead (enc_defer)", defer > 0, str(defer))
+        check("slow AES: no encrypted reply refused as late, none armed after the deadline",
+              sa["ifs_late_enc"] == sb["ifs_late_enc"] == 0 and
+              max(sa["ifs_max_used_enc"], sb["ifs_max_used_enc"]) / US < T_IFS_ARM_US,
+              f"late {sa['ifs_late_enc']} / {sb['ifs_late_enc']}")
     if not lost:
         r = []
         conn.on("disconnection", r.append)

@@ -183,13 +183,16 @@ async def main():
     mtu = await asyncio.wait_for(peer.request_mtu(247), 10)
     await asyncio.wait_for(conn.set_data_length(251, 2120), 10)
     await asyncio.sleep(0.3)
-    check("ATT MTU 247 and data length 251 negotiated", mtu == 247, f"mtu {mtu}")
+    check("ATT MTU 247 negotiated, data length 251 asked (128 granted: page 7 has no CCM engine here)", mtu == 247,
+          f"mtu {mtu}")
     big = bytes(range(200))
     await B.notify_subscribers(ch, big)
     await wait_for(lambda: len(notes) == 4, 3)
-    check("a 200-byte notification (one 207-byte LL PDU) from the peripheral", notes[-1:] == [big])
-    longs = [f for f in air.frames if f[1] == "peripheral" and f[3] != 0x8E89BED6 and len(f[4]) > 200]
-    check("peripheral sent LL PDUs over 200 bytes", len(longs) >= 1, f"{len(longs)}")
+    check("a 200-byte notification (207 octets of L2CAP, two LL PDUs under the 128 cap) from the peripheral",
+          notes[-1:] == [big])
+    lens = [f[4][1] for f in air.frames if f[1] == "peripheral" and f[3] != 0x8E89BED6 and len(f[4]) >= 2]
+    check("peripheral's longest LL PDU payload is the granted 128 octets", max(lens, default=0) == 128,
+          f"max {max(lens, default=0)}")
 
     # ---- 2b. connection update requested by the peripheral: 15 ms, peripheral latency 4 ---------------------------
     await phystat(A, True); await phystat(B, True)

@@ -243,6 +243,69 @@ static void spec_vectors(void)
     CHECK(tx(DATA1_PT[0], 27) == 0 && !memcmp(pushed, DATA1_CT, 33), "LL_DATA1 again after the ECB (key reloaded)");
 }
 
+static uint32_t stat32(unsigned off)
+{
+    uint8_t out[MG_PHYSTAT_LEN], nout = 0;
+    uint32_t v;
+    mg_phystat_vs_cmd(NULL, 0, out, &nout);
+    memcpy(&v, out + off, 4);
+    return v;
+}
+#define ENC_DEFER 99                            /* reply offsets of the encryption counters (mg_phystat.h) */
+#define ENC_REUSE 103
+
+/* data length, resent PDUs and late encryption without the engine (ble_phy.c "CCM without AesCcm's engine") */
+static void ccm_limits(void)
+{
+    uint8_t first[260], again[260];
+    unsigned n;
+    CHECK(ble_phy_max_data_pdu_pyld() == (p.ccm_eng ? 251 : 128), "supported data length %u", ble_phy_max_data_pdu_pyld());
+
+    /* a resent PDU (same LLID, payload and counter; SN / NESN / MD may differ) reuses the ciphertext on the C path */
+    for (unsigned i = 0; i < 200; i++) tx_pt[i] = (uint8_t)(i * 13 + 5);
+    enc_on(SK, 77, 1);
+    uint32_t r0 = stat32(ENC_REUSE);
+    CHECK(tx(0x02, 200) == 0, "first send");
+    memcpy(first, pushed, n = npushed);
+    CHECK(tx(0x02 | 0x1C, 200) == 0 && npushed == n && !memcmp(pushed + 2, first + 2, n - 2), "resend: same ciphertext");
+    CHECK(stat32(ENC_REUSE) == r0 + (p.ccm_eng ? 0 : 1), "resend: ciphertext reused on the C path only (%u)",
+          stat32(ENC_REUSE) - r0);
+    ble_phy_encrypt_counter_set(78, 1);
+    CHECK(tx(0x02, 200) == 0 && memcmp(pushed + 2, first + 2, n - 2), "next counter: a new ciphertext");
+    memcpy(again, pushed, npushed);
+    ble_phy_encrypt_counter_set(78, 1);
+    tx_pt[199] ^= 1;
+    CHECK(tx(0x02, 200) == 0 && memcmp(pushed + 2, again + 2, 200), "other payload, same counter: computed again");
+    tx_pt[199] ^= 1;
+    CHECK(tx(0x03, 200) == 0 && memcmp(pushed + 2, again + 2, n - 2), "other LLID: computed again");
+    enc_on(SK, 78, 1);
+    uint32_t r1 = stat32(ENC_REUSE);
+    CHECK(tx(0x02, 200) == 0 && !memcmp(pushed + 2, again + 2, n - 2) && stat32(ENC_REUSE) == r1,
+          "new key (same value): computed again, same result");
+    uint8_t frame[260];
+    memcpy(frame, pushed, npushed);
+    rx(frame, npushed);
+    CHECK(!mic_failed() && !memcmp(got + 2, tx_pt, 200), "reused / recomputed ciphertext decrypts");
+
+    /* the LL's question before a new PDU (BLE_PHY_ENC_TX_FIT): fits before the T_IFS reply's arm time? */
+    uint32_t d0 = stat32(ENC_DEFER);
+    rx(frame, npushed);
+    p.tx_at_valid = 0;
+    now_stamp = eof_stamp + 30 * 60;            /* 114 us left: 251 bytes take 84.4 us on the C path (+ 10 %) */
+    CHECK(ble_phy_enc_tx_fits(27) && ble_phy_enc_tx_fits(251), "30 us after the EOF: 251 bytes fit");
+    now_stamp = eof_stamp + 60 * 60;            /* 84 us left: not on the C path, the engine's 29.2 us do */
+    CHECK(ble_phy_enc_tx_fits(27), "60 us after the EOF: 27 bytes fit");
+    CHECK(ble_phy_enc_tx_fits(251) == p.ccm_eng, "60 us after the EOF: 251 bytes %s", p.ccm_eng ? "fit" : "do not fit");
+    CHECK(ble_phy_enc_tx_fits(128), "60 us after the EOF: 128 bytes fit (46 us)");
+    now_stamp = eof_stamp + 130 * 60;            /* 14.5 us left */
+    CHECK(!ble_phy_enc_tx_fits(128), "130 us after the EOF: 128 bytes do not fit");
+    CHECK(stat32(ENC_DEFER) == d0 + (p.ccm_eng ? 1 : 2), "held-back PDUs counted (%u)", stat32(ENC_DEFER) - d0);
+    p.tx_at_valid = 1; p.tx_at = (now_stamp + 400 * 60) & STAMP_MASK;
+    CHECK(ble_phy_enc_tx_fits(251), "a scheduled start 400 us away: 251 bytes fit");
+    ble_phy_disable();
+    CHECK(ble_phy_enc_tx_fits(251), "no transmit time known: fits (nothing to hold back for)");
+}
+
 static void suite(void)
 {
     ble_phy_init();
@@ -312,6 +375,7 @@ static void suite(void)
     memcpy(&late, out + 33, 4);
     CHECK(late == 1, "late encrypted reply counted (%u)", late);
     CHECK(mg_phystat_vs_cmd((const uint8_t *)"\x02", 1, out, &nout) == 0x12, "phystat bad parameter");
+    ccm_limits();
 }
 
 int main(void)

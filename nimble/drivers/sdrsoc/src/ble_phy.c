@@ -14,7 +14,10 @@
  * - AES-CCM is done here: encrypt in ble_phy_tx before pushing, decrypt + MIC check at RX_END before ble_ll_rx_end.
  *   On an AesCcm image (IO page 7 CAPS reads "CCM1") the whole PDU goes through the gateware engine
  *   (mg_ccm_pdu in ccm_hw.c: ~26 us per 251-byte direction); else CCM in C on the AES block (ccm_hw.c, ~84 us),
- *   or in software with AES=sw (ble_ccm.c).
+ *   or in software with AES=sw (ble_ccm.c). Without the engine the data length is capped so that a long encrypted
+ *   frame can still be answered with a long one at T_IFS (ble_phy_max_data_pdu_pyld), a resent PDU reuses its
+ *   ciphertext (ccm_cache) and a new PDU whose encryption would come too late waits while an empty PDU goes out
+ *   (ble_phy_enc_tx_fits, BLE_PHY_ENC_TX_FIT); README.md "Encryption".
  * - Transmit power: a per-frame digital attenuation, BLE_SET [21:16] in dB, applied by the gateware to BleTx's samples
  *   (gateware FLAG_BLETXPWR; MG_X_SYS_STATUS [0] says the image has it). Full scale at the AD9361's TX gain
  *   is NimBLE's 0 dBm for the LL's level (ble_phy_tx_power_set, the ceiling); the per-connection policy knows what
@@ -392,6 +395,55 @@ static uint32_t rxbuf[(MG_RXC_BUF_LEN + 3) / 4];   /* word aligned, as ble_phy_r
 /* word aligned and a whole number of words long: the CCM engine moves the PDU as 32-bit words (mg_ccm_pdu) */
 static uint8_t txbuf[(2 + BLE_PHY_MAX_PDU_LEN + 4 + 3) & ~3u] __attribute__((aligned(4)));
 
+/* ---- CCM without AesCcm's engine: data length, resent PDUs, late encryption -----------------------------------
+ * A reply at T_IFS must be armed within 144.5 us of the received frame's EOF stamp (ble_phy_tx). On the C path
+ * (AES block, ccm_hw.c) that holds the receive path, decrypt + MIC check of the received payload and encrypt + MIC of
+ * the reply. Measured on the core (Verilator, README.md "Timing budget"): 34.2 us receive path, 2.41 us per AES
+ * block, 2 nb + 3 blocks for an nb-block payload. With 10 % margin the largest payload both ways is 128 octets
+ * (8 blocks: 1.1 x (34.2 + 2 x 19 x 2.41) = 138.4 us; 144 octets: 1.1 x 135.4 = 148.9 us), so that is what the
+ * controller supports (connMaxTx/RxOctets, Core Vol 6 Part B 4.5.10) on an image without the engine; with it, 251
+ * (about 91.6 us for 247 + 247). Software AES (AES=sw, about 93 us for one 27-byte CCM) cannot answer at T_IFS at
+ * any length, so it offers the minimum, 27. */
+#define CCM_C_MAX_OCTETS    128
+#define CCM_AES_BLOCK_NS    2410        /* one AES block on the C path, register round trip included */
+#define CCM_SW_BLOCK_NS     13300       /* one block of software AES (ISS estimate: 93 us / 7 blocks) */
+#define CCM_ENG_BASE_NS     4000        /* AesCcm engine call: base + per payload byte (6.7 / 29.2 us at 27 / 251) */
+#define CCM_ENG_BYTE_NS     100
+
+uint8_t ble_phy_max_data_pdu_pyld(void)
+{
+#ifdef MG_AES_HW
+    return mg_ccm_engine() ? BLE_LL_DATA_PDU_MAX_PYLD : CCM_C_MAX_OCTETS;
+#else
+    return 27;                      /* the least connMaxTxOctets a controller may support */
+#endif
+}
+
+/* time one encrypt + MIC of a len-byte payload takes, stamps */
+static uint32_t ccm_cost(unsigned len)
+{
+    uint32_t blocks = 2 * ((len + 15) / 16) + 3;
+#ifdef MG_AES_HW
+    if (p.ccm_eng) {
+        return (CCM_ENG_BASE_NS + CCM_ENG_BYTE_NS * len) * US / 1000;
+    }
+    return blocks * CCM_AES_BLOCK_NS * US / 1000;
+#else
+    return blocks * CCM_SW_BLOCK_NS * US / 1000;
+#endif
+}
+
+/* The ciphertext of the last PDU encrypted in C. A resent PDU has the same LLID, payload and packet counter
+ * (Core Vol 6 Part B 4.5.9: the counter moves only when a PDU is acknowledged), so its ciphertext is the same:
+ * reused instead of computed again. This also gets a PDU out whose first encryption came too late: the second
+ * attempt costs a copy. Cleared with every new key or IV. */
+static struct {
+    uint8_t valid, aad, len, dir;
+    uint64_t ctr;
+    uint8_t pt[BLE_LL_DATA_PDU_MAX_PYLD];
+    uint8_t ct[BLE_LL_DATA_PDU_MAX_PYLD + 4];
+} ccm_cache;
+
 /* ---------------------------------------------------------------------------------------------------------- */
 static void cmd(uint32_t w)
 {
@@ -613,6 +665,29 @@ void ble_phy_set_txend_cb(ble_phy_tx_end_func cb, void *arg)
     p.txend_arg = arg;
 }
 
+#if MYNEWT_VAL(BLE_PHY_ENC_TX_FIT)
+/* The LL asks before it starts a new PDU on an encrypted link (controller/ble_phy.h): can its payload be encrypted
+ * before the frame is due? The due time is the one ble_phy_tx will use (a scheduled start, or T_IFS after the frame
+ * just received); the estimate is ccm_cost + 10 %, plus 1 us for the PDU copy and the push. No: the LL sends an empty
+ * PDU now and keeps the PDU (counted in 0xFFF2 enc_defer). */
+int ble_phy_enc_tx_fits(uint8_t pyld_len)
+{
+    uint32_t t;
+    if (p.tx_at_valid) {
+        t = p.tx_at;
+    } else if (p.rx_eof_valid) {
+        t = (p.rx_eof + BLE_LL_IFS * US - MG_IFS_PORT_LAT - MG_RADIO_EXTRA) & STAMP_MASK;
+    } else {
+        return 1;
+    }
+    if (lead(t) >= (int32_t)(ccm_cost(pyld_len) * 11 / 10 + 2 + US)) {
+        return 1;
+    }
+    g_mg_role_stats.enc_defer++;
+    return 0;
+}
+#endif
+
 int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
 {
     uint8_t hdr, att;
@@ -650,14 +725,26 @@ int ble_phy_tx(ble_phy_tx_pducb_t pducb, void *pducb_arg)
         if (p.ccm_eng) {                    /* whole PDU in the gateware engine: MIC appended, length + 4 */
             txbuf[1] = (uint8_t)len;
             mg_ccm_pdu(&p.aes, p.iv, p.ctr, p.dir, p.hdr_mask, txbuf, 0);
+            ccm_time(&g_mg_enc_timing.enc_max, &g_mg_enc_timing.enc_max_len, s0, len);
         } else
 #endif
-        {
+        if (ccm_cache.valid && ccm_cache.len == len && ccm_cache.ctr == p.ctr && ccm_cache.dir == p.dir &&
+            ccm_cache.aad == (hdr & p.hdr_mask) && memcmp(ccm_cache.pt, &txbuf[2], len) == 0) {
+            memcpy(&txbuf[2], ccm_cache.ct, len + 4);       /* resent PDU: the same ciphertext */
+            g_mg_role_stats.enc_reuse++;
+        } else {
             uint8_t nonce[13];
+            memcpy(ccm_cache.pt, &txbuf[2], len);
             ble_ccm_nonce(nonce, p.ctr, p.dir, p.iv);
             ble_ccm_encrypt(&p.aes, nonce, hdr & p.hdr_mask, &txbuf[2], len, &txbuf[2 + len]);
+            memcpy(ccm_cache.ct, &txbuf[2], len + 4);
+            ccm_cache.len = (uint8_t)len;
+            ccm_cache.ctr = p.ctr;
+            ccm_cache.dir = p.dir;
+            ccm_cache.aad = hdr & p.hdr_mask;
+            ccm_cache.valid = 1;
+            ccm_time(&g_mg_enc_timing.enc_max, &g_mg_enc_timing.enc_max_len, s0, len);
         }
-        ccm_time(&g_mg_enc_timing.enc_max, &g_mg_enc_timing.enc_max_len, s0, len);
         len += 4;
     }
     txbuf[1] = (uint8_t)len;
@@ -962,7 +1049,6 @@ void ble_phy_restart_rx(void)
 int ble_phy_state_get(void) { return p.state; }
 uint8_t ble_phy_xcvr_state_get(void) { return p.state; }
 int ble_phy_rx_started(void) { return p.rx_started; }
-uint8_t ble_phy_max_data_pdu_pyld(void) { return BLE_LL_DATA_PDU_MAX_PYLD; }
 void ble_phy_rx_maxlen_set(uint8_t maxlen) { p.rx_maxlen = maxlen; }
 
 /* Transmit power (see the top of the file): 0 dBm = full scale at the AD9361's TX gain, 1 dB steps down to
@@ -1129,9 +1215,14 @@ void ble_phy_encrypt_enable(const uint8_t *key)
 {
     aes128_init(&p.aes, key);
     p.enc = 1;
+    ccm_cache.valid = 0;
 }
 void ble_phy_encrypt_header_mask_set(uint8_t mask) { p.hdr_mask = mask; }
-void ble_phy_encrypt_iv_set(const uint8_t *iv) { memcpy(p.iv, iv, 8); }
+void ble_phy_encrypt_iv_set(const uint8_t *iv)
+{
+    memcpy(p.iv, iv, 8);
+    ccm_cache.valid = 0;
+}
 void ble_phy_encrypt_counter_set(uint64_t counter, uint8_t dir_bit)
 {
     p.ctr = counter;
@@ -1186,6 +1277,8 @@ uint8_t mg_phystat_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t 
     o = put16(o, r->per_win_max_us);
     o = put16(o, r->per_err_max);
     o = put32(o, r->lon_skip);
+    o = put32(o, r->enc_defer);
+    o = put32(o, r->enc_reuse);
     if (len == 1) {
         memset(r, 0, sizeof(*r));
         memset(&g_mg_phy_stats, 0, sizeof(g_mg_phy_stats));

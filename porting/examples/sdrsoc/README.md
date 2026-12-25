@@ -17,8 +17,10 @@ Licensing: NimBLE is Apache-2.0. The port files listed below are MIT licensed, a
 | `nimble/transport/sdrsoc_mbox/` | HCI transport over the SoC's byte mailbox in H4 framing (`BLE_TRANSPORT_HS: custom`), the vendor commands 0xFFF0-0xFFF4 and the host-silence timer (0xFFF5 is in `src/lonotice.c`, see "Radio-away notice") |
 | `porting/examples/sdrsoc/` | this standalone build: `Makefile`, `cfg/syscfg.yml` (syscfg overrides), `tools/nimble_syscfg.py` (makes `syscfg.h` without `newt`), `src/main.c`, `src/mg_hal_timer.c` (`hal_timer` on the SoC's 1 MHz timer), `src/mg_net.c` (IPv6 router advertisements on the SoC's network page; `src/net_lwip.c` + `src/mg_lwip.c` the lwIP variant, `lwip/` its options), `src/rxcal.c` + `include/sdrsoc/rxcal.h` (the receive calibration block), `include/sdrsoc/regs.h` + `arch.h` (the SoC contract), `arch/rv32` (reset, trap entry, linker script), `arch/native` (the SoC simulated in a host process), `test/` |
 
-Outside these directories the port changes one thing in NimBLE itself: the opt-in `BLE_LL_EXT_SCHED_BLOCK` hook in
-the scheduler (`nimble/controller`, its own commit), which the radio-away notice uses. The port was written against commit
+Outside these directories the port changes two things in NimBLE itself, each an opt-in hook in `nimble/controller`
+in its own commit: `BLE_LL_EXT_SCHED_BLOCK` in the scheduler, which the radio-away notice uses, and
+`BLE_PHY_ENC_TX_FIT` in the connection's transmit path, which lets the driver hold back a new PDU whose encryption
+would come too late (see "Encryption"). The port was written against commit
 `aadc1b104ab97fce8cd12dfb9baa2f9553e8ebaa` (NimBLE 1.11.0-rc1, Core 5.4).
 
 ## The hardware contract
@@ -232,8 +234,8 @@ started and those armed too late are counted too.
 over HCI. Frames go out at BLE_AT, and a capture block hears them if it is armed on that channel and access
 address with the SOF inside its window; the coordinator runs one virtual clock across both. The test: a full
 channel map (24 % of the peripheral's windows on deaf channels, the link holds), the core channel map, GATT read /
-write / notify with a 247-byte MTU and 251-byte data length, a connection parameter update to 15 ms with latency 4
-(about one anchor window per five central events), LE Secure Connections pairing and encrypted traffic, a bond
+write / notify with a 247-byte MTU and data length 251 asked (128 granted on the Aes128 page), a connection
+parameter update to 15 ms with latency 4 (about one anchor window per five central events), LE Secure Connections pairing and encrypted traffic, a bond
 with IRKs, then a reconnection with both sides on RPAs and address resolution on (the advertiser's AdvA and the
 CONNECT_IND's InitA resolved through each side's resolving list), encrypted with the bonded key, and a supervision
 timeout when the central stops. CPU time costs no virtual time there, so T_IFS is not measured by it: the
@@ -252,7 +254,10 @@ time for the receive path (34.2 us), each AesCcm call (4 us + 0.1 us per byte) a
 that arithmetic gives and a reply the core could not arm in time is refused as late here too. The model is three
 measured numbers, not the code's own timing: the Verilator benches and 0xFFF2 on the board stay the authority.
 Results (cost model on): AesCcm, 247 + 247 bytes at T_IFS: 91.6 us used, 52.9 us left; C path, 144 + 144 bytes:
-135.4 us used, 9 us left; C path, 247 + 247 bytes: late (see "Encryption").
+135.4 us used, 9 us left; C path, 247 + 247 bytes: late (see "Encryption"). Since the data length cap the C path
+grants 128 octets: 128 + 128 bytes 125.8 us used, 18.7 us left, and the 251-byte burst runs at 132 bytes on air. A
+third run, `--ccm c --aes-ns 4000` (the AES block made slow, so 128 + 128 no longer fit), checks the empty-PDU
+fallback: the link holds and both bursts arrive.
 
 ## Timing budget
 
@@ -301,14 +306,33 @@ peripheral's connection reply 34.2 us mean on the same bench, see "Timing budget
 it). So:
 
 - received frame long, reply empty or short (the usual case, including a 176-byte notification): fits;
-- both long (more than about 144 bytes each, with data length extension): the reply is late, `ble_phy_tx` returns
-  `BLE_PHY_ERR_TX_LATE`, and the LL ends the connection event. No counter moves, but the next event is the same
-  exchange again: the peer resends its unacknowledged long PDU, and the reply is the same queued long PDU, late
-  again. With both sides streaming long PDUs the peer hears nothing and drops the link by supervision timeout
-  (`make enc-air` with the C path reproduces it: 24 late replies, then 0x08 on the central). Not throughput, a lost
-  link: on an image without the AesCcm engine the data length must stay at or below about 144 bytes both ways (or
-  48 one way against 247 the other) while both directions can be busy, or a late reply must fall back to an empty
-  PDU that acknowledges the peer's (not done).
+- both long (more than about 144 bytes each, with data length extension): the reply is late. Before the fixes below,
+  `ble_phy_tx` returned `BLE_PHY_ERR_TX_LATE`, the LL ended the connection event, and the next event was the same
+  exchange again (the peer resends its unacknowledged long PDU, the reply is the same queued long PDU, late again):
+  with both sides streaming long PDUs the peer heard nothing and dropped the link by supervision timeout (`make
+  enc-air`, C path, with the cost model: 24 late replies, then 0x08 on the central).
+
+So without the engine the driver does three things (`ble_phy.c`, "CCM without AesCcm's engine"):
+
+- **Data length cap.** `ble_phy_max_data_pdu_pyld` returns 128 when page 7 has no engine (251 with it; 27 with
+  AES=sw), and NimBLE takes it as supportedMaxTxOctets and supportedMaxRxOctets (Core Vol 6 Part B 4.5.10), so LE
+  Read Maximum Data Length, LL_LENGTH_REQ / RSP and the per-connection connMaxTx/RxOctets never go above it, whatever
+  the host asks for. 128 is the largest payload with which decrypt + encrypt both ways fit with 10 % margin by the
+  core's measured figures: 34.2 us receive path + 2 x (2 x 8 + 3) x 2.41 us = 125.8 us, x 1.1 = 138.4 of 144.5 us (144
+  octets: 135.4 us, x 1.1 = 148.9). On the board's linear fit (11.7 us + 0.29 us per byte) 128 + 128 is 131.8 us. The
+  cap is global: unencrypted links on such an image are capped too.
+- **Resent PDUs reuse their ciphertext.** A resent PDU carries the same LLID, payload and packet counter (4.5.9; the
+  counter moves only when a PDU is acknowledged), so its ciphertext is the same: the driver keeps the last one it
+  computed in C and copies it out again (0xFFF2 `enc_reuse`). A PDU whose first encryption came too late then goes out
+  at the next attempt for the price of a copy.
+- **Empty PDU instead of a late new one** (`BLE_PHY_ENC_TX_FIT`, controller/ble_phy.h). Before the LL takes a new PDU
+  off the queue of an encrypted connection it asks `ble_phy_enc_tx_fits(length)`; the driver compares the time left
+  before the frame is due (the scheduled start, or T_IFS after the frame just received) with the cost of encrypting
+  that payload + 10 %. If it would not fit, the LL sends an empty PDU, which is itself a new PDU (transmitSeqNum, the
+  peer acknowledged as usual) and needs no CCM (empty PDUs are never encrypted), and the PDU stays first in the queue
+  for the next transmission (0xFFF2 `enc_defer`). A PDU already sent is never swapped: resends keep LLID, SN and
+  payload (4.5.9). With the cap this does not fire at the measured timing; it covers what the cap does not (a slower
+  core, interrupts in the way).
 
 On an image whose IO page 7 is AesCcm (page 7 CAPS reads "CCM1"; registers `MG_CCM_*` in
 `include/sdrsoc/regs.h`) the driver hands the whole PDU to the gateware CCM engine instead: `ble_phy_init` probes
@@ -327,8 +351,9 @@ ifs_min_lead_enc, ifs_max_used_enc, dec_max, dec_max_len, enc_max, enc_max_len. 
 (95 in all, format still 1, so a reader of the first 51 keeps working): u32 per_win, per_hit, per_empty, per_deaf,
 per_txwin, per_ifs, cen_ev, cen_late, per_err_n; i32 per_err_sum; u16 per_win_max_us, per_err_max (see "Peripheral
 role"; anchor errors in stamps), then u32 lon_skip, the connection events skipped for a radio-away notice (see
-"Radio-away notice"; 99 bytes in all, a reader of the first 95 keeps working). The Command Complete is then 105 bytes,
-so `BLE_TRANSPORT_EVT_SIZE` is 108 (`hci_mbox.c` checks the size at build time).
+"Radio-away notice"; 99 bytes in all, a reader of the first 95 keeps working), then u32 enc_defer and enc_reuse (see
+"Encryption"; 107 bytes in all). The Command Complete is then 113 bytes, so `BLE_TRANSPORT_EVT_SIZE` is 116
+(`hci_mbox.c` checks the size at build time).
 
 `make enc-test` is a unit test of the driver's part (the LL stubbed, the AES block modelled; everything twice: on the
 Aes128 page and on the AesCcm page, `arch/native/aes_model.c` with the engine modelled, which must take the engine
