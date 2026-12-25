@@ -685,6 +685,18 @@ syscfg.defs:
             - BLE_LL_EXT
         experimental: 1
         value: 0
+    BLE_PHY_ENC_TX_FIT:
+        description: >
+            Lets a PHY whose CCM runs in software (or otherwise slowly) keep a
+            new PDU off the air when its encryption would not finish before
+            the frame is due: before taking a new PDU off the transmit queue
+            of an encrypted connection, the LL asks ble_phy_enc_tx_fits() with
+            the payload length; on 0 it sends an empty PDU instead (a new PDU
+            with transmitSeqNum, acknowledging the peer as usual) and leaves
+            the PDU queued for the next transmission. PDUs already sent are
+            resent as they are (Core Vol 6 Part B 4.5.9). See ble_phy.h.
+        experimental: 1
+        value: 0
 # Below settings allow to change scheduler timings. These should be left at
 # default values unless you know what you are doing!
     BLE_LL_SCHED_AUX_MAFS_DELAY:

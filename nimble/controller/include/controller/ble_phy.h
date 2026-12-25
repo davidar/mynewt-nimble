@@ -162,6 +162,18 @@ int ble_phy_rx_started(void);
  */
 uint8_t ble_phy_max_data_pdu_pyld(void);
 
+#if MYNEWT_VAL(BLE_PHY_ENC_TX_FIT)
+/*
+ * Called by the LL in interrupt context before it takes a new PDU off the
+ * transmit queue of an encrypted connection, after the transmit time is known
+ * (ble_phy_tx_set_start_time, or a frame just received for a reply at T_IFS).
+ * pyld_len is the payload length without the MIC. Return 0 if the PHY could
+ * not encrypt that payload before the frame must go out: the LL then sends an
+ * empty PDU and keeps the PDU for the next transmission.
+ */
+int ble_phy_enc_tx_fits(uint8_t pyld_len);
+#endif
+
 /* Gets the current access address */
 uint32_t ble_phy_access_addr_get(void);
 

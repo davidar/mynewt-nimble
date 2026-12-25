@@ -1196,6 +1196,24 @@ ble_ll_conn_tx_pdu(struct ble_ll_conn_sm *connsm)
             }
         }
 #endif
+#if MYNEWT_VAL(BLE_PHY_ENC_TX_FIT)
+        /*
+         * A new PDU the PHY could not encrypt in time: an empty PDU now (a new
+         * PDU itself, so transmitSeqNum and the acknowledgment work as usual),
+         * this one stays first in the queue.
+         */
+        if (connsm->flags.encrypted) {
+            ble_hdr = BLE_MBUF_HDR_PTR(m);
+            llid = ble_hdr->txinfo.hdr_byte & BLE_LL_DATA_HDR_LLID_MASK;
+            pktlen = pkthdr->omp_len;
+            cur_txlen = (llid == BLE_LL_LLID_CTRL) ? pktlen :
+                        ble_ll_conn_adjust_pyld_len(connsm, pktlen);
+            if (cur_txlen && !ble_phy_enc_tx_fits(cur_txlen)) {
+                connsm->flags.empty_pdu_txd = 1;
+                goto conn_tx_pdu;
+            }
+        }
+#endif
         /* Take packet off queue*/
         STAILQ_REMOVE_HEAD(&connsm->conn_txq, omp_next);
         ble_hdr = BLE_MBUF_HDR_PTR(m);
