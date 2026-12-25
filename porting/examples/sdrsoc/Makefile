@@ -38,6 +38,11 @@
 #   BSD-3-Clause, not vendored). MDNS=1 (with LWIP=1) adds lwIP's mDNS / DNS-SD responder: MDNS_HOST the host name
 #   (default sdrsoc), MDNS_SERVICES "<service>.<_udp|_tcp>:<port> ..." (default none). The fabric must pass UDP 5353 to
 #   ff02::fb to the core for queries to arrive (SocFrames' mDNS option). Default LWIP=0: today's firmware, unchanged.
+# RFCAT=1: an RfCat-protocol endpoint on UDP 5030 (RfCat messages, e.g. rflib with a UDP transport) and 5031 (bare
+#   frames, e.g. GNU Radio's Socket PDU block) sending raw GFSK frames (src/rfcat_ep.c, src/rfcat_bits.c, src/mg_udp.c,
+#   include/sdrsoc/rfcat.h). RFCAT_LO_MHZ: the transmitter's LO in MHz (default 2440; carriers are LO + whole MHz). The
+#   fabric must pass the two ports to the core (SocFrames' rfcat option) and offer IO page 9 (the transmit-buffer owner
+#   flag); `make rfcat-test` tests the frame builder on the host. Default RFCAT=0: today's firmware, unchanged.
 # NIMBLE is the root of this mynewt-nimble tree. Build products go to OUT; delete it by hand to start over.
 # EX = this example's directory, from the Makefile's own path, so `make -f <path>/Makefile` works from anywhere.
 EX            := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -74,6 +79,9 @@ LWIP_DEFS     := $(if $(filter 1,$(MDNS)),-DMG_NET_MDNS $(if $(MDNS_HOST),-DMG_M
 else
 NET_SRC       := $(EX)/src/mg_net.c $(EX)/src/ra_sched.c
 endif
+RFCAT         ?= 0
+RFCAT_SRC     := $(if $(filter 1,$(RFCAT)),$(EX)/src/rfcat_ep.c $(EX)/src/rfcat_bits.c $(EX)/src/mg_udp.c)
+RFCAT_DEFS    := $(if $(filter 1,$(RFCAT)),-DMG_RFCAT $(if $(RFCAT_LO_MHZ),-DRFC_LO_MHZ=$(RFCAT_LO_MHZ)))
 # the mDNS responder's deepest path (a probe tiebreak inside response handling) needs ~3.5 KB of stack on its own
 comma         := ,
 STACK_BYTES   ?= $(if $(filter 1,$(MDNS)),8192)
@@ -87,7 +95,7 @@ WDT_SRC        = $(if $(filter 1,$(WDT_FEED)),$(EX)/src/mg_wdt.c)
 WDT_DEFS       = $(if $(filter 1,$(WDT_FEED)),-DMG_WDT_FEED)
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
 	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(NET_SRC) $(EX)/src/rxcal.c \
-	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c $(WDT_SRC)
+	$(EX)/src/lonotice.c $(EX)/src/lonotice_rules.c $(EX)/src/main.c $(WDT_SRC) $(RFCAT_SRC)
 
 
 INC = -I$(EX)/include -I$(EX)/otrcp/include -I$(DRV)/include -I$(NPL)/include -I$(DRV)/src -I$(OUT)/$(T)/include -I$(NIMBLE)/nimble/include \
@@ -98,13 +106,13 @@ ID_DEFS        = $(if $(PUBLIC_ADDR),-DMYNEWT_VAL_BLE_LL_PUBLIC_DEV_ADDR=$(PUBLI
 ID_DEFS       += $(if $(NET_MAC),-DMG_NET_MAC='$(NET_MAC)')
 ID_DEFS       += $(if $(NET_ULA),-DMG_NET_ULA_PREFIX='$(NET_ULA)')
 ID_DEFS       += $(if $(FW_TAG),-DMG_FW_TAG='"$(FW_TAG)"')
-CFLAGS_COMMON = $(ID_DEFS) $(WDT_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+CFLAGS_COMMON = $(ID_DEFS) $(WDT_DEFS) $(RFCAT_DEFS) $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) $(HCI_DEFS) -DMG_FW_GIT='"$(MG_FW_GIT)"' -DNIMBLE_CFG_CONTROLLER=1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
 	-Wno-address-of-packed-member -std=gnu11 $(PREFIX_MAP)
 ifeq ($(AES),hw)
 CFLAGS_COMMON += -DMG_AES_HW
 endif
 
-.PHONY: lwip-host lwip-test lwip-bench native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air enc-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
+.PHONY: rfcat-test lwip-host lwip-test lwip-bench native rv32 test smoke silence-smoke txpwr-test enc-test lonotice-test lonotice-air enc-air rpa-bench air-test check-nimble otrcp-libs native-otrcp rv32-otrcp check-ot otrcp-bench
 check-nimble:
 	@test -d $(NIMBLE)/nimble/controller/src || { echo "NIMBLE=$(NIMBLE) is not a mynewt-nimble tree"; exit 1; }
 
@@ -120,7 +128,7 @@ vpath %.c $(sort $(dir $(NIMBLE_SRC) $(OUR_SRC))) $(EX)/arch/native $(EX)/arch/r
 native: check-nimble $(OUT)/native/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/native/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=native $(OUT)/native/sdrsoc-ll
-NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c))
+NATIVE_OBJ = $(patsubst %.c,$(OUT)/native/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/native/sim.c arch/native/aes_model.c $(if $(filter 1,$(RFCAT)),arch/native/net_model.c)))
 $(OUT)/native/obj/%.o: %.c $(OUT)/native/include/syscfg/syscfg.h
 	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) $(INC) -c $< -o $@
 $(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c $(EX)/lwip/lwipopts.h
@@ -197,6 +205,11 @@ ra-test:
 	gcc -O1 -g -Wall -Wextra -I$(EX)/include -o $(OUT)/ra_sched_test $(EX)/test/ra_sched_test.c $(EX)/src/ra_sched.c
 	$(OUT)/ra_sched_test
 
+rfcat-test:
+	@mkdir -p $(OUT)
+	gcc -O1 -g -Wall -Wextra -I$(EX)/include -o $(OUT)/rfcat_test $(EX)/test/rfcat_test.c $(EX)/src/rfcat_bits.c
+	$(OUT)/rfcat_test
+
 lonotice-test:
 	@mkdir -p $(OUT)
 	gcc -O1 -g -Wall -I$(EX)/include -o $(OUT)/lonotice_test $(EX)/test/lonotice_test.c $(EX)/src/lonotice_rules.c
@@ -259,7 +272,7 @@ native-otrcp: check-nimble check-ot $(OUT)/native-ot/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/native-ot/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=native-ot $(OUT)/native-ot/nimble-otrcp
 NATIVE_OT_OBJ = $(patsubst %.c,$(OUT)/native-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) \
-	arch/native/sim.c arch/native/aes_model.c arch/native/ieee802154_model.c))
+	arch/native/sim.c arch/native/aes_model.c arch/native/ieee802154_model.c $(if $(filter 1,$(RFCAT)),arch/native/net_model.c)))
 $(OUT)/native-ot/obj/%.o: %.c $(OUT)/native-ot/include/syscfg/syscfg.h
 	gcc -O2 -g -DMG_NATIVE -DMG_OTRCP $(CFLAGS_COMMON) $(INC) $(OT_INC) -c $< -o $@
 $(OUT)/native-ot/nimble-otrcp: $(NATIVE_OT_OBJ) $(call OT_LIBS,native)

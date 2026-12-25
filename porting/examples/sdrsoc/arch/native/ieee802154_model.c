@@ -76,6 +76,8 @@ static unsigned txn;
 static int owned;
 static uint32_t refused_core, refused_host, lapses;
 static uint64_t own_idle_since;
+static uint64_t raw_until;               /* a raw frame (CMD_GO_RAW) on air until this sample */
+unsigned z_raw_frames;
 static unsigned claim_refuse;
 static int claim_refused_last;
 static struct {
@@ -398,7 +400,7 @@ static void advance(uint64_t smp)
         if (trace) fprintf(stderr, "z: LO %s\n", a ? "away" : "home");
     }
     /* ownership lapse */
-    if (owned && tx.st == 0 && txn == 0 && smp - own_idle_since > (uint64_t)LAPSE_US * SMP_PER_US) {
+    if (owned && tx.st == 0 && txn == 0 && smp >= raw_until && smp - own_idle_since > (uint64_t)LAPSE_US * SMP_PER_US) {
         owned = 0;
         lapses++;
         irq_latch |= 1u << MG_X_IRQ_OTR_LAPSE;
@@ -451,6 +453,17 @@ void z_cmd(uint32_t w, uint64_t smp)
             txb[txn++] = (uint8_t)w;
             txb[txn++] = (uint8_t)(w >> 8);
             txb[txn++] = (uint8_t)(w >> 16);
+        } else if (op == 0x22) {
+            /* GO_RAW: the buffer's bytes as one raw frame, lead + 8 bits per byte at the frame's rate; busy until then */
+            static const unsigned kbps[4] = {1000, 2000, 500, 250};
+            unsigned lead = (w >> 8) & 0xFF, rate = (w >> 6) & 3;
+            if (tx.st || smp < raw_until) break;
+            if (txn == 0) { result(4, 0, 0); break; }
+            raw_until = smp + (uint64_t)(lead + 8u * txn) * 1000u * SMP_PER_US / kbps[rate];
+            z_raw_frames++;
+            if (trace) fprintf(stderr, "z: GO_RAW %u bytes, step %u, rate %u, lead %u, dev %u\n", txn, w & 0x3F, rate,
+                               lead, (w >> 16) & 0xFF);
+            txn = 0;
         } else if (op == 0x21) {
             unsigned slot = w & 0x3F;
             if (tx.st) {
@@ -572,7 +585,7 @@ uint32_t z_rd(uint32_t off, uint64_t smp)
         return v;
     }
     case MG_X_OTR_TX_OWN: return (owned ? MG_OTR_OWN_OWNED : 0) | (claim_refused_last ? MG_OTR_OWN_REFUSED : 0) |
-                                 (tx.st || txn ? MG_OTR_OWN_BUSY : 0) | (lapses & 0xFF) << 8;
+                                 (tx.st || txn || smp < raw_until ? MG_OTR_OWN_BUSY : 0) | (lapses & 0xFF) << 8;
     case MG_X_OTR_TX_REFUSED: return (refused_host & 0xFFFF) | refused_core << 16;
     case MG_X_OTR_RXGAIN: {
         int g = (rxgain2 >= 0 && US(smp) / 1000 >= rxgain_ms) ? rxgain2 : rxgain;

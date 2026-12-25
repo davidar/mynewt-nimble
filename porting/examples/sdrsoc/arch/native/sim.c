@@ -314,10 +314,21 @@ static int air_receiving(void)
     return 0;
 }
 
+#ifdef MG_RFCAT
+#include "net_model.h"
+static FILE *cmd_log;
+#endif
+
 static void radio_cmd(uint32_t w)
 {
     uint32_t op = w >> 24;
     ncmd++;
+#ifdef MG_RFCAT
+    if (cmd_log) {                      /* MG_CMD_LOG=<file>: every command word, for bit-for-bit comparisons */
+        fprintf(cmd_log, "%08x\n", w);
+        fflush(cmd_log);
+    }
+#endif
     if (trace) {
         fprintf(stderr, "[%10u us] cmd %08x\n", us_now(), w);
     }
@@ -404,6 +415,9 @@ static void radio_cmd(uint32_t w)
 static uint32_t pending(void)
 {
     uint32_t p = irq_latch;
+#ifdef MG_RFCAT
+    p |= n_pending();
+#endif
     uint32_t now_us = us_now();
     if (tx.pend && (air_fd >= 0 ? samples() >= tx.end_s : (int32_t)(now_us - tx.end_us) >= 0)) {
         tx.pend = 0;
@@ -437,7 +451,7 @@ static uint32_t pending(void)
 
 static void poll_stdin(int64_t timeout_us)
 {
-    struct pollfd pfd[1 + Z_MAX_FDS];
+    struct pollfd pfd[1 + Z_MAX_FDS + 4];
     struct timespec ts = {timeout_us / 1000000, (timeout_us % 1000000) * 1000};
     int n = 0, nz = 0;
     if (!stdin_eof && hci_rfd >= 0) {
@@ -445,6 +459,10 @@ static void poll_stdin(int64_t timeout_us)
     }
 #ifdef MG_OTRCP
     nz = z_pollfds(&pfd[n], Z_MAX_FDS);
+#endif
+#ifdef MG_RFCAT
+    int nn = n_pollfds(&pfd[n + nz], 4);
+    nz += nn;
 #endif
     if (n + nz == 0) {
         if (timeout_us > 0) {
@@ -456,7 +474,14 @@ static void poll_stdin(int64_t timeout_us)
         return;
     }
 #ifdef MG_OTRCP
-    z_pollin(&pfd[n], nz, samples());
+    z_pollin(&pfd[n], nz
+#ifdef MG_RFCAT
+             - nn
+#endif
+             , samples());
+#endif
+#ifdef MG_RFCAT
+    n_pollin();
 #endif
     if (n && (pfd[0].revents & (POLLIN | POLLHUP))) {
         uint8_t b[256];
@@ -503,6 +528,9 @@ static void run_isrs(void)
 uint32_t mg_rd(uint32_t off)
 {
     if (mg_aes_owns(off)) return mg_aes_rd(off);
+#ifdef MG_RFCAT
+    if (n_owns(off)) return n_rd(off);
+#endif
 #ifdef MG_OTRCP
     if (z_owns(off)) return z_rd(off, samples());
 #endif
@@ -551,6 +579,9 @@ uint32_t mg_rd(uint32_t off)
 void mg_wr(uint32_t off, uint32_t v)
 {
     if (mg_aes_owns(off)) { mg_aes_wr(off, v); return; }
+#ifdef MG_RFCAT
+    if (n_owns(off)) { n_wr(off, v); return; }
+#endif
 #ifdef MG_OTRCP
     if (z_owns(off)) { z_wr(off, v, samples()); return; }
 #endif
@@ -711,6 +742,10 @@ void mg_arch_init(void)
         srand((unsigned)atoi(getenv("MG_SEED")));
     }
     inj_init();
+#ifdef MG_RFCAT
+    n_init();
+    if (getenv("MG_CMD_LOG")) cmd_log = fopen(getenv("MG_CMD_LOG"), "w");
+#endif
 #ifdef MG_OTRCP
     if (z_init(trace, samples()) == Z_SPINEL_STDIO) {
         hci_rfd = hci_wfd = -1;              /* stdin/stdout carry Spinel: the HCI mailbox has no host */

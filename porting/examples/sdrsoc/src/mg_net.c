@@ -33,6 +33,9 @@
 #include "sdrsoc/arch.h"
 #include "sdrsoc/net.h"
 #include "sdrsoc/ra_sched.h"
+#ifdef MG_RFCAT
+#include "sdrsoc/rfcat.h"
+#endif
 
 #define RA_VALID_S 7200u
 #define RA_PREFERRED_S 3600u
@@ -135,6 +138,23 @@ static int tx(uint32_t len)
     return 1;
 }
 
+#ifdef MG_RFCAT
+int mg_net_frame_out(const uint32_t *words, uint32_t len)
+{
+    uint32_t n = (len + 2u + 3u) / 4u;
+    uint32_t sp = mg_rd(MG_X_NET_TX_SPACE);
+    if (!(sp & (1u << 31)) || (sp & 0xFFFFu) < n) {
+        mg_net_stats.tx_busy++;
+        return 0;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        mg_wr(MG_X_NET_TX_DATA, words[k]);
+    }
+    mg_wr(MG_X_NET_TX_COMMIT, len);
+    return 1;
+}
+#endif
+
 static int send_ra(const uint8_t *dmac, const uint8_t *dip)
 {
     uint8_t *m = TXF + 54;
@@ -169,6 +189,11 @@ static void rx_frame(uint32_t len, uint32_t now)
 {
     const uint8_t *f = RXF;
     uint32_t plen;
+#ifdef MG_RFCAT
+    if (mg_udp_input(f, len)) {
+        return;
+    }
+#endif
     if (len < 54 + 4 || f[12] != 0x86 || f[13] != 0xdd || (f[14] >> 4) != 6 || f[20] != 58) {
         mg_net_stats.rx_ignored++;
         return;
@@ -305,6 +330,9 @@ int mg_net_init(void)
     ll_addr[11] = 0xff;
     ll_addr[12] = 0xfe;
     memcpy(ll_addr + 13, own_mac + 3, 3);
+#ifdef MG_RFCAT
+    mg_udp_init(own_mac, ll_addr, ula_addr);
+#endif
     ble_npl_event_init(&net_ev, net_poll, NULL);
     ble_npl_callout_init(&net_co, &g_ble_ll_data.ll_evq, net_poll, NULL);
     uint32_t now = os_cputime_get32();

@@ -37,6 +37,9 @@
 #endif
 #include "sdrsoc/net_lwip.h"
 #include "sdrsoc/ra_sched.h"
+#ifdef MG_RFCAT
+#include "sdrsoc/rfcat.h"
+#endif
 
 #define RA_VALID_S 7200u
 #define RA_PREFERRED_S 3600u
@@ -199,6 +202,11 @@ void netl_input(const uint8_t *f, uint32_t len, uint32_t now)
         netl_stats.rx_bad++;
         return;
     }
+#ifdef MG_RFCAT
+    if (mg_udp_input(f, len)) {     /* the RfCat ports: src/mg_udp.c, not lwIP (the same code as without lwIP) */
+        return;
+    }
+#endif
     if (f[20] == 58 && plen >= 4) {
         uint8_t type = f[54];
         if (type == 133) {
@@ -794,6 +802,9 @@ void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host
     memset(ula_addr, 0, 16);
     memcpy(ula_addr, ula, 8);
     ula_addr[15] = 1;
+#ifdef MG_RFCAT
+    mg_udp_init(own_mac, ll_addr, ula_addr);
+#endif
     rnd ^= ((uint32_t)mac[3] << 16) | ((uint32_t)mac[4] << 8) | mac[5];
     clk_us = now; clk_ms = 0; clk_frac = 0;
     mg_ra_init(&ra, now, rnd ^ now);

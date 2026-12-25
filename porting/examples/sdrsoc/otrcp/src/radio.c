@@ -1395,10 +1395,22 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
 }
 
 /* claim the TX buffer (the owner flag), then push + GO; refused: try again every ms, then give up as CCA failure */
+#ifdef MG_RFCAT
+static uint8_t ext_owner;                     /* another client in this firmware owns the buffer (otrcp_ext_tx_claim) */
+#endif
 static void tx_try_claim(void)
 {
+#ifdef MG_RFCAT
+    if (ext_owner) {                          /* the gateware's owner is "the core": our claim would succeed at once */
+        mg_rd(MG_X_OTR_TX_OWN);
+    } else
+#endif
     mg_wr(MG_X_OTR_TX_OWN, MG_OTR_OWN_CLAIM);
-    if (!(mg_rd(MG_X_OTR_TX_OWN) & MG_OTR_OWN_OWNED)) {
+    if (
+#ifdef MG_RFCAT
+        ext_owner ||
+#endif
+        !(mg_rd(MG_X_OTR_TX_OWN) & MG_OTR_OWN_OWNED)) {
         otrcp_stats.tx_claim_retry++;
         if (++tx_claims >= CLAIM_TRIES) {
             tx_result = ST_CAF;
@@ -1474,9 +1486,55 @@ static void tx_finish(otInstance *aInstance)
     otPlatRadioTxDone(aInstance, &tx_frame, ack, err);
 }
 
+#ifdef MG_RFCAT
+/* ---- other transmit clients in this firmware (src/rfcat_ep.c) -----------------------------------------------------
+ * The gateware knows one owner of the transmit buffer, the core; inside the core OpenThread and the other client take
+ * turns: a claim is granted only while OpenThread has no frame of its own in progress, OpenThread's claims are refused
+ * (and retried every ms, as for a host-held buffer) while the other client owns it, and the source-60 words that come
+ * meanwhile go to the client. */
+static void (*ext_result)(uint32_t w);
+uint32_t otrcp_ext_claims;
+int otrcp_ext_tx_claim(void (*result)(uint32_t w))
+{
+    if (ext_owner) {
+        return 1;
+    }
+    if (tx_state != TX_IDLE) {
+        return 0;
+    }
+    mg_wr(MG_X_OTR_TX_OWN, MG_OTR_OWN_CLAIM);
+    if (!(mg_rd(MG_X_OTR_TX_OWN) & MG_OTR_OWN_OWNED)) {
+        return 0;
+    }
+    ext_owner = 1;
+    ext_result = result;
+    otrcp_ext_claims++;
+    return 1;
+}
+
+void otrcp_ext_tx_release(void)
+{
+    if (!ext_owner) {
+        return;
+    }
+    if (tx_state == TX_IDLE) {
+        mg_wr(MG_X_OTR_TX_OWN, 0);
+    }
+    ext_owner = 0;
+    ext_result = NULL;
+    otrcp_kick();                             /* the event FIFO may hold words that arrived meanwhile */
+}
+#endif
+
 static void tx_result_word(uint32_t r)
 {
     unsigned st = (r >> 16) & 0xF;
+#ifdef MG_RFCAT
+    if (ext_owner && st != ST_OWNED) {
+        if (ext_result) ext_result(r);
+        return;
+    }
+#endif
     if (st == ST_OWNED) {
         return;                               /* a host GO refused because we own the buffer: not our frame */
     }

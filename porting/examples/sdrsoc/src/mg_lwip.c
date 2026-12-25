@@ -10,6 +10,9 @@
 #include "os/os_cputime.h"
 #include "nimble/nimble_npl.h"
 #include "controller/ble_ll.h"
+#ifdef MG_RFCAT
+#include "sdrsoc/rfcat.h"
+#endif
 #include "sdrsoc/arch.h"
 #include "sdrsoc/net.h"
 #include "sdrsoc/net_lwip.h"
@@ -55,6 +58,10 @@ int netl_output(const uint32_t *words, uint32_t len)
     mg_wr(MG_X_NET_TX_COMMIT, len);
     return 1;
 }
+
+#ifdef MG_RFCAT
+int mg_net_frame_out(const uint32_t *words, uint32_t len) { return netl_output(words, len); }
+#endif
 
 static void net_poll(struct ble_npl_event *ev)
 {
