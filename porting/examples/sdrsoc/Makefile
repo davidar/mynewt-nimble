@@ -60,6 +60,7 @@ MDNS          ?= 0
 LWIP_SRC      ?=
 ifeq ($(LWIP),1)
 NET_SRC       := $(EX)/src/mg_lwip.c $(EX)/src/net_lwip.c
+RV_STR_SRC    := $(EX)/src/mg_string.c
 LWIP_CSRC     := $(addprefix core/,init.c def.c mem.c memp.c netif.c pbuf.c timeouts.c udp.c inet_chksum.c ip.c) \
 	$(addprefix core/ipv6/,ethip6.c icmp6.c inet6.c ip6.c ip6_addr.c mld6.c nd6.c) netif/ethernet.c \
 	$(if $(filter 1,$(MDNS)),apps/mdns/mdns.c apps/mdns/mdns_domain.c apps/mdns/mdns_out.c)
@@ -73,6 +74,8 @@ endif
 comma         := ,
 STACK_BYTES   ?= $(if $(filter 1,$(MDNS)),8192)
 LDSTACK        = $(if $(STACK_BYTES),-Wl$(comma)--defsym=MG_STACK_SIZE=$(STACK_BYTES))
+# MDNS=1: lwIP's probes and announcements go through net_lwip.c's splitter (one record set per packet and per poll)
+LDWRAP         = $(if $(filter 1,$(LWIP)),$(if $(filter 1,$(MDNS)),-Wl$(comma)--wrap=mdns_send_outpacket))
 LWIP_OBJ       = $(patsubst %.c,$(OUT)/$(1)/obj/lwip/%.o,$(LWIP_CSRC))
 OUR_SRC := $(NPL)/src/npl_bare.c $(EX)/src/mg_hal_timer.c $(DRV)/src/ble_phy.c $(DRV)/src/ble_hw.c $(DRV)/src/aes128.c \
 	$(DRV)/src/ble_ccm.c $(DRV)/src/ccm_hw.c $(TRN)/src/hci_mbox.c $(NET_SRC) $(EX)/src/rxcal.c \
@@ -116,7 +119,7 @@ $(OUT)/native/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
 	@mkdir -p $(dir $@)
 	gcc -O2 -g -DMG_NATIVE $(CFLAGS_COMMON) -Wno-format -c $< -o $@
 $(OUT)/native/sdrsoc-ll: $(NATIVE_OBJ) $(call LWIP_OBJ,native)
-	gcc -o $@ $^
+	gcc $(LDWRAP) -o $@ $^
 
 # ---- rv32 ----------------------------------------------------------------------------------------------------
 RV       = riscv64-unknown-elf-
@@ -126,7 +129,7 @@ RVFLAGS  = -march=$(RVARCH) -mabi=ilp32 -Os -ffunction-sections -fdata-sections 
 rv32: check-nimble $(OUT)/rv32/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/rv32/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32 $(OUT)/rv32/sdrsoc-ll.elf
-RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o \
+RV_OBJ = $(patsubst %.c,$(OUT)/rv32/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(RV_STR_SRC) arch/rv32/arch.c)) $(OUT)/rv32/obj/start.o \
 	$(call LWIP_OBJ,rv32)
 $(OUT)/rv32/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
 	@mkdir -p $(dir $@)
@@ -137,7 +140,7 @@ $(OUT)/rv32/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
 $(OUT)/rv32/sdrsoc-ll.elf: $(RV_OBJ) $(EX)/arch/rv32/soc.ld
 	$(RV)gcc -march=rv32im -mabi=ilp32 -specs=picolibc.specs -nostartfiles -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld \
-	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) -Wl,-Map,$(OUT)/rv32/sdrsoc-ll.map -o $@ $(RV_OBJ) -lc -lgcc
+	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) $(LDWRAP) -Wl,-Map,$(OUT)/rv32/sdrsoc-ll.map -o $@ $(RV_OBJ) -lc -lgcc
 	$(RV)size $@
 	$(RV)objcopy -O binary $@ $(OUT)/rv32/sdrsoc-ll.bin
 
@@ -151,14 +154,14 @@ $(OUT)/lwip-host/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
 	@mkdir -p $(dir $@)
 	gcc -O1 -g -DMG_NATIVE $(LWIP_INC) $(LWIP_DEFS) -c $< -o $@
 $(OUT)/lwip-host/lwip_host: $(EX)/test/lwip_host.c $(EX)/src/net_lwip.c $(call LWIP_OBJ,lwip-host)
-	gcc -O1 -g -Wall -DMG_NATIVE $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) -I$(EX)/include -o $@ $^
+	gcc -O1 -g -Wall -DMG_NATIVE $(NET_DEFS) $(LWIP_INC) $(LWIP_DEFS) -I$(EX)/include $(LDWRAP) -o $@ $^
 # cycles and stack per path on RV32IM in the ISS (test/lwip_bench.py); LWIP=1 MDNS=1 LWIP_SRC=...
 lwip-bench:
 	@test -n "$(LWIP_SRC)" -a "$(LWIP)" = 1 -a "$(MDNS)" = 1 || { echo "lwip-bench needs LWIP=1 MDNS=1 LWIP_SRC=..."; exit 1; }
 	@mkdir -p $(OUT)/lwip-bench
 	$(RV)gcc $(subst $(RVARCH),rv32im_zicsr,$(RVFLAGS)) -I$(EX)/include $(LWIP_INC) $(LWIP_DEFS) -nostartfiles \
-	  -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf -o $(OUT)/lwip-bench/lwip_bench.elf \
-	  $(EX)/arch/rv32/start.S $(EX)/test/lwip_bench.c $(EX)/src/net_lwip.c $(addprefix $(LWIP_SRC)/src/,$(LWIP_CSRC)) -lc -lgcc
+	  -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld -Wl,--defsym=vfprintf=__i_vfprintf $(LDWRAP) -o $(OUT)/lwip-bench/lwip_bench.elf \
+	  $(EX)/arch/rv32/start.S $(EX)/test/lwip_bench.c $(EX)/src/net_lwip.c $(EX)/src/mg_string.c $(addprefix $(LWIP_SRC)/src/,$(LWIP_CSRC)) -lc -lgcc
 	$(PYTHON) -I $(EX)/test/lwip_bench.py $(OUT)/lwip-bench/lwip_bench.elf
 
 lwip-test: lwip-host
@@ -243,7 +246,7 @@ $(OUT)/native-ot/nimble-otrcp: $(NATIVE_OT_OBJ) $(call OT_LIBS,native)
 rv32-otrcp: check-nimble check-ot $(OUT)/rv32-ot/include/syscfg/syscfg.h
 	@mkdir -p $(OUT)/rv32-ot/obj
 	$(MAKE) --no-print-directory -f $(EX)/Makefile T=rv32-ot $(OUT)/rv32-ot/nimble-otrcp.elf
-RV_OT_OBJ = $(patsubst %.c,$(OUT)/rv32-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) arch/rv32/arch.c)) \
+RV_OT_OBJ = $(patsubst %.c,$(OUT)/rv32-ot/obj/%.o,$(notdir $(NIMBLE_SRC) $(OUR_SRC) $(OTRCP_SRC) $(RV_STR_SRC) arch/rv32/arch.c)) \
 	$(OUT)/rv32-ot/obj/start.o $(call LWIP_OBJ,rv32-ot)
 $(OUT)/rv32-ot/obj/lwip/%.o: $(LWIP_SRC)/src/%.c
 	@mkdir -p $(dir $@)
@@ -254,7 +257,7 @@ $(OUT)/rv32-ot/obj/start.o: $(EX)/arch/rv32/start.S
 	$(RV)gcc $(RVFLAGS) -c $< -o $@
 $(OUT)/rv32-ot/nimble-otrcp.elf: $(RV_OT_OBJ) $(call OT_LIBS,rv32) $(EX)/arch/rv32/soc.ld
 	$(RV)gcc -march=rv32im -mabi=ilp32 -specs=picolibc.specs -nostartfiles -Wl,--gc-sections -T $(EX)/arch/rv32/soc.ld \
-	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) -Wl,-Map,$(OUT)/rv32-ot/nimble-otrcp.map -o $@ $(RV_OT_OBJ) \
+	  -Wl,--defsym=vfprintf=__i_vfprintf $(LDSTACK) $(LDWRAP) -Wl,-Map,$(OUT)/rv32-ot/nimble-otrcp.map -o $@ $(RV_OT_OBJ) \
 	  -Wl,--start-group $(call OT_LIBS,rv32) -Wl,--end-group -lc -lgcc
 	$(RV)size $@
 	$(RV)objcopy -O binary $@ $(OUT)/rv32-ot/nimble-otrcp.bin

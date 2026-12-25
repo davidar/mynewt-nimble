@@ -26,6 +26,10 @@
 #include "netif/ethernet.h"
 #ifdef MG_NET_MDNS
 #include "lwip/apps/mdns.h"
+#include "lwip/apps/mdns_priv.h"
+#include "lwip/apps/mdns_out.h"
+#include "lwip/prot/dns.h"
+#include "lwip/prot/iana.h"
 #endif
 #include "sdrsoc/net_lwip.h"
 
@@ -57,6 +61,7 @@ static uint32_t ow[NETL_MAX_WORDS];     /* outgoing frame: 2 zero bytes, then th
 
 static uint32_t next_ra, last_mc, mc_at;
 static uint8_t mc_req;
+static uint8_t slice_busy;      /* a frame left since the last netl_poll returned (or the chunk queue was filled) */
 
 /* lwIP's millisecond clock from the caller's 32-bit microsecond clock (wraps every 71 min; this one does not) */
 static uint32_t clk_us, clk_ms, clk_frac;
@@ -120,6 +125,7 @@ static int out(uint32_t len)
         return 0;
     }
     netl_stats.tx_frames++;
+    slice_busy = 1;
     return 1;
 }
 
@@ -291,6 +297,137 @@ static void add_services(const char *s)
         s = e;
     }
 }
+
+/* Probes and announcements in slices.
+ * lwIP sends a probe (RFC 6762 8.1) and an announcement (8.3) as one packet carrying every record: the host's AAAA
+ * records, one reverse-mapping PTR per address (34 labels each) and four records per service. Building it costs
+ * ~4 ms on the soft core for the announcement (name compression reads every earlier name back out of the packet),
+ * and all of it runs in the link layer's event queue, so LL work and OpenThread tasklets wait that long, twice
+ * after boot. Here the message is split into one packet per record set, queued, and netl_poll sends one packet per
+ * call, only in a call that sent nothing else, MG_NET_MDNS_GAP_US apart. The records and their contents are lwIP's;
+ * only the packing changes. RFC 6762 allows records of one response in several packets (section 17 for size; a
+ * cache-flush applies per name, type and class, and every rrset stays in one packet: both AAAA records together).
+ *   announcement: [AAAA x addresses] [PTR <reverse of address k>] per address, [PTR _services, PTR instance, SRV,
+ *                 TXT] per service (lwIP adds the AAAA records to a service packet as additional records, as it does
+ *                 for any SRV answer)
+ *   probe:        [question <host> ANY + AAAA in the authority section] [question <instance> ANY + SRV + TXT] per
+ *                 service: each name's question travels with its own records, so tiebreaking (8.2) is unchanged
+ * Every other message (answers to queries) is sent whole, as lwIP built it. The linker routes lwIP's calls here
+ * (Makefile: -Wl,--wrap=mdns_send_outpacket); mdns_out.c's own calls (delayed answers) are not wrapped. */
+#ifndef MG_NET_MDNS_GAP_US
+#define MG_NET_MDNS_GAP_US 2000u
+#endif
+#define MDNS_ALL_SERV (REPLY_SERVICE_TYPE_PTR | REPLY_SERVICE_NAME_PTR | REPLY_SERVICE_SRV | REPLY_SERVICE_TXT)
+#define CHUNK_Q 16u
+
+err_t __real_mdns_send_outpacket(struct mdns_outmsg *msg, struct netif *netif);
+
+static struct mdns_outmsg chunk_q[CHUNK_Q];
+static uint8_t chunk_head, chunk_n;
+
+static int is_announcement(const struct mdns_outmsg *m)
+{
+    if (m->flags != (DNS_FLAG1_RESPONSE | DNS_FLAG1_AUTHORATIVE) || !m->cache_flush || m->tx_id || m->legacy_query ||
+        m->unicast_reply_requested || m->probe_query_recv || m->host_questions || m->dest_port != LWIP_IANA_PORT_MDNS) {
+        return 0;
+    }
+    for (int i = 0; i < MDNS_MAX_SERVICES; i++) {
+        if (m->serv_questions[i] || (m->serv_replies[i] && m->serv_replies[i] != MDNS_ALL_SERV)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_probe(const struct mdns_outmsg *m)
+{
+    return !(m->flags & DNS_FLAG1_RESPONSE) && m->host_questions == QUESTION_PROBE_HOST_ANY && !m->tx_id &&
+           !m->legacy_query && m->dest_port == LWIP_IANA_PORT_MDNS;
+}
+
+/* the message's own fields (flags, destination, cache flush) with no questions and no records */
+static struct mdns_outmsg *chunk_new(const struct mdns_outmsg *m, uint32_t k)
+{
+    struct mdns_outmsg *c = &chunk_q[(chunk_head + chunk_n + k) % CHUNK_Q];
+    memset(c, 0, sizeof(*c));
+    c->tx_id = m->tx_id;
+    c->flags = m->flags;
+    SMEMCPY(&c->dest_addr, &m->dest_addr, sizeof(c->dest_addr));
+    c->dest_port = m->dest_port;
+    c->cache_flush = m->cache_flush;
+    return c;
+}
+
+/* split m into chunk_q (after the queued ones); returns the number of packets, 0 if not split */
+static uint32_t chunk_split(const struct mdns_outmsg *m)
+{
+    int probe = is_probe(m);
+    if (!probe && !is_announcement(m)) {
+        return 0;
+    }
+    uint32_t n = 0, cap = CHUNK_Q - chunk_n;
+    struct mdns_outmsg *c;
+    if (m->host_questions || (m->host_replies & (REPLY_HOST_A | REPLY_HOST_AAAA))) {
+        if (n == cap) return 0;
+        c = chunk_new(m, n++);
+        c->host_questions = m->host_questions;
+        c->host_replies = m->host_replies & (REPLY_HOST_A | REPLY_HOST_AAAA);
+    }
+    if (m->host_replies & REPLY_HOST_PTR_V4) {
+        if (n == cap) return 0;
+        c = chunk_new(m, n++);
+        c->host_replies = REPLY_HOST_PTR_V4;
+    }
+    if (m->host_replies & REPLY_HOST_PTR_V6) {
+        for (int k = 0; k < 8; k++) {
+            if (m->host_reverse_v6_replies & (1u << k)) {
+                if (n == cap) return 0;
+                c = chunk_new(m, n++);
+                c->host_replies = REPLY_HOST_PTR_V6;
+                c->host_reverse_v6_replies = (u8_t)(1u << k);
+            }
+        }
+    }
+    for (int i = 0; i < MDNS_MAX_SERVICES; i++) {
+        if (m->serv_questions[i] || m->serv_replies[i]) {
+            if (n == cap) return 0;
+            c = chunk_new(m, n++);
+            c->serv_questions[i] = m->serv_questions[i];
+            c->serv_replies[i] = m->serv_replies[i];
+        }
+    }
+    return n;
+}
+
+err_t __wrap_mdns_send_outpacket(struct mdns_outmsg *msg, struct netif *netif)
+{
+    uint32_t n = chunk_split(msg);
+    if (n > 1) {
+        chunk_n = (uint8_t)(chunk_n + n);
+        netl_stats.mdns_split++;
+        slice_busy = 1;                 /* the first packet goes at the next netl_poll, not in this call */
+        return ERR_OK;
+    }
+    if (is_probe(msg) || is_announcement(msg)) {
+        netl_stats.mdns_whole += n == 0;    /* no room in the queue (one record set is sent whole as well) */
+    }
+    return __real_mdns_send_outpacket(msg, netif);
+}
+
+/* one queued packet, if this call is otherwise idle */
+static void chunk_poll(void)
+{
+    if (!chunk_n || slice_busy) {
+        return;
+    }
+    struct mdns_outmsg *c = &chunk_q[chunk_head];
+    if (__real_mdns_send_outpacket(c, &nif) == ERR_OK) {
+        chunk_head = (uint8_t)((chunk_head + 1u) % CHUNK_Q);
+        chunk_n--;
+        netl_stats.mdns_chunks++;
+    }
+    /* a packet the transmitter could not take is tried again at the next call (lwIP counts nothing for it) */
+}
 #endif
 
 void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host, const char *mdns_services,
@@ -312,6 +449,10 @@ void netl_init(const uint8_t mac[6], const uint8_t ula[8], const char *mdns_host
     next_ra = now + MG_NET_RA_FIRST_US;
     last_mc = now - MG_NET_MC_MIN_US;
     mc_req = 0;
+    slice_busy = 0;
+#ifdef MG_NET_MDNS
+    chunk_head = chunk_n = 0;
+#endif
 
     lwip_init();
     netif_add_noaddr(&nif, NULL, if_init, ethernet_input);
@@ -361,12 +502,21 @@ uint32_t netl_poll(uint32_t now)
         }
     }
     sys_check_timeouts();
+#ifdef MG_NET_MDNS
+    chunk_poll();
+#endif
     uint32_t t = next_ra;
     if (mc_req && after(t, mc_at)) {
         t = mc_at;
     }
     int32_t d = (int32_t)(t - now);
     uint32_t wait = d > 0 ? (uint32_t)d : 1u;
+#ifdef MG_NET_MDNS
+    if (chunk_n && wait > MG_NET_MDNS_GAP_US) {
+        wait = MG_NET_MDNS_GAP_US;
+    }
+#endif
+    slice_busy = 0;
     u32_t lw = sys_timeouts_sleeptime();
     if (lw != SYS_TIMEOUTS_SLEEPTIME_INFINITE && lw < 1000u && lw * 1000u < wait) {
         wait = lw ? lw * 1000u : 1000u;

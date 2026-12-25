@@ -225,6 +225,23 @@ def main():
         ms = list(mdns_out(out))           # q2 > 1 s after q1's answer: a record is multicast at most once a second
                                            # (RFC 6762 6), and q2's answer carries the AAAA records again
         ok &= check("mDNS probes and announces at start-up", any(t < 3000000 for t, f, m in ms), len(ms))
+        # probes and announcements leave one record set per packet (net_lwip.c, "Probes and announcements in
+        # slices"): every announcement packet answers one name only, and together they carry every record
+        ann = [dns_records(m) for t, f, m in ms if t < 3000000 and m[2] & 0x80]
+        ann_an = [r[:struct.unpack_from(">H", m, 6)[0]] for r, (t, f, m) in
+                  zip(ann, [x for x in ms if x[0] < 3000000 and x[2][2] & 0x80])]
+        names = [{n for n, ty, rd in an if ty != 12 or not n.startswith("_services.")} for an in ann_an]
+        got = {(n, ty) for an in ann_an for n, ty, rd in an}
+        want = {(HOST + ".local", 28), ("_services._dns-sd._udp.local", 12), ("_etherbone._udp.local", 12),
+                ("_hci._udp.local", 12), (HOST + "._etherbone._udp.local", 33), (HOST + "._hci._udp.local", 33),
+                (HOST + "._etherbone._udp.local", 16), (HOST + "._hci._udp.local", 16)}
+        rev = [n for n, ty in got if ty == 12 and n.endswith(".ip6.arpa")]
+        ok &= check("announcements: one record set per packet, all records, both reverse names",
+                    want <= got and len(set(rev)) == 2 and all(len(n) <= 3 for n in names) and
+                    all(not ({HOST + ".local"} & n and len(n) > 1) for n in names), (sorted(got), names))
+        probes = [dns_records(m) for t, f, m in ms if t < 3000000 and not m[2] & 0x80]
+        ok &= check("probes: one name per packet (its question and its records)",
+                    probes and all(len({n for n, ty, rd in p_ if ty != 28}) <= 1 for p_ in probes), probes)
         after = [(t, dns_records(m)) for t, f, m in ms if t >= 3100000]
         aaaa = {rd for t, rs_ in after for n, ty, rd in rs_ if t < 4500000 and ty == 28 and n == HOST + ".local"}
         ok &= check("AAAA query for <host>.local -> both addresses", {ULA1, LL} <= aaaa, aaaa)
