@@ -194,9 +194,13 @@ check("phystat cleared", v[1] == 0 and v[2] == 0 and v[7] == 0 and v[10] == 0xFF
 # register reads 0 and the live gain is unknown (no gain motion).
 VS_RXCAL = 0x3F4
 RXCAL = "<BBBhhhh11bbbBBhbbI"    # version, the block (23 bytes), hw register, live gain, delta, sens, floor, sets: 34
-def rxcal(params=b""):
+RXCAL_TX = "<BBBhIIII"            # then the transmit power rule's part: version, mode, state, P_full x10, counts: 21
+def rxcal(params=b"", tx=False):
     r = cmd(0x3F, VS_RXCAL, params)
-    return r[0], (struct.unpack(RXCAL, r[1:]) if len(r) == 1 + struct.calcsize(RXCAL) else None)
+    n = struct.calcsize(RXCAL)
+    if len(r) != 1 + n + struct.calcsize(RXCAL_TX):
+        return r[0], None
+    return r[0], (struct.unpack(RXCAL_TX, r[1 + n:]) if tx else struct.unpack(RXCAL, r[1:1 + n]))
 st, v = rxcal()
 check("rxcal read: version 1, built-in defaults (follow the register, ref gain 40, -1 dB/step, floor -66, sens -68)",
       st == 0 and v and v[0] == 1 and v[1:7] == (1, 40, -256, -37 * 256, 127 * 256, 0) and v[7:18] == (0,) * 11
@@ -213,8 +217,25 @@ for bad, why in ((blk[:-1], "short"), (bytes([2]) + blk[1:], "unknown flag"), (b
                  (blk[:10] + bytes([33]) + blk[11:], "channel correction 33")):
     st, v2 = rxcal(bad)
     check("rxcal refused: %s" % why, st == 0x12 and v2 and v2[25] == 1 and struct.pack("<BBhhhh11bbb", *v2[1:20]) == blk)
+st, t = rxcal(tx=True)
+check("rxcal tx part: version 1, observe, no 802.15.4 radio port here (rule inactive), built-in P_full 19.5 dBm",
+      st == 0 and t == (1, 0, 0, 195, 0, 0, 0, 0), str(t))
+st, t = rxcal(blk + struct.pack("<Bh", 1, 172), tx=True)
+check("rxcal 26-byte set: apply + host P_full 17.2 dBm (state: host P_full; not applying without the radio port)",
+      st == 0 and t and t[1:4] == (1, 4, 172), str(t))
+for bad, why in ((blk + struct.pack("<Bh", 2, 172), "unknown tx mode bit"), (blk + struct.pack("<Bh", 1, 401), "P_full 40.1"),
+                 (blk + struct.pack("<Bh", 1, -101), "P_full -10.1"), (blk + b"\x01", "24 bytes"),
+                 (blk + b"\x01\x00", "25 bytes")):
+    st, t2 = rxcal(bad, tx=True)
+    check("rxcal refused: %s" % why, st == 0x12 and t2 and t2[1:4] == (1, 4, 172), str(t2))
+st, t = rxcal(blk, tx=True)
+check("rxcal 23-byte set keeps the tx part", st == 0 and t and t[1:4] == (1, 4, 172), str(t))
+st, t = rxcal(blk + struct.pack("<Bh", 0, 0x7FFF), tx=True)
+check("rxcal tx part back to observe + built-in", st == 0 and t and t[1:4] == (0, 0, 195), str(t))
 st, v = rxcal(b"\xff")
-check("rxcal back to the defaults (sets 2)", st == 0 and v and v[2] == 40 and v[6] == 0 and v[19] == -68 and v[25] == 2, str(v))
+check("rxcal back to the defaults (sets 5)", st == 0 and v and v[2] == 40 and v[6] == 0 and v[19] == -68 and v[25] == 5, str(v))
+st, t = rxcal(tx=True)
+check("rxcal defaults: observe, built-in P_full", st == 0 and t and t[1:4] == (0, 0, 195), str(t))
 
 # 0xFFF5: the radio-away notice (include/sdrsoc/lonotice.h). Validation as the host's model (lonotice.check_params):
 # an invalid command answers the status byte alone; an accepted one 15 return bytes (version, seq, connections,

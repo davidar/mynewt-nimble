@@ -40,7 +40,7 @@ extern int ble_ll_set_public_addr(const uint8_t *addr);
 #define MG_VS_BUILD 0xFFF3
 /* MG_VS_RXCAL (OCF 0x3F4): the receive calibration block shared by the BLE RSSI and the 802.15.4 radio port
  * (porting/examples/sdrsoc/include/sdrsoc/rxcal.h, README "Receive calibration"): read, set, or back to defaults.
- * MG_RXCAL_REPLY_LEN (34) return parameter bytes. */
+ * MG_RXCAL_REPLY_LEN (55) return parameter bytes: the receive part (34) and the transmit power rule's part. */
 #define MG_VS_RXCAL 0xFFF4
 /* 0xFFF5, the radio-away notice, needs the link layer's state and runs in the LL task: it is registered in NimBLE's
  * own vendor command table (porting/examples/sdrsoc/src/lonotice.c), not answered here. */

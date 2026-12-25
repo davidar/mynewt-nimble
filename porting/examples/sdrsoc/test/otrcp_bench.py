@@ -70,7 +70,7 @@ class Dev:
         self.base = 1_000_000                     # us at the start of the current call
         self.irq_en = 0; self.cmp = 0; self.cmp_en = 0
         self.smbx_rx = bytearray(); self.smbx_tx = bytearray(); self.eops = 0
-        self.ring = []; self.ev = []; self.cmds = []; self.own = 0; self.ctrl = 0
+        self.ring = []; self.ev = []; self.cmds = []; self.own = 0; self.ctrl = 0; self.flags2 = 0
     def us(self, st): return self.base + cycles(st) // MHZ
     def rd(self, off, st):
         if off == 0x0000: return self.pend()
@@ -100,6 +100,7 @@ class Dev:
         if off in (0x9080, 0x9084, 0x9088, 0x9090, 0x9094, 0x9098): return 0x0A0A0A0A
         if off == 0x90C0: return self.own
         if off == 0x9100: return 0
+        if off == 0x9124: return self.flags2
         if off == 0x9200: return (0x100 | self.smbx_rx.pop(0)) if self.smbx_rx else 0
         if off == 0x9204: return len(self.smbx_rx)
         if off == 0x920C: return 512
@@ -243,7 +244,114 @@ def main(elf, zthread=False):
     print("longest single OpenThread event (pre-emptible): %d cycles = %.1f us" % (ev_max, ev_max / MHZ))
     print("deepest stack below the call: %d bytes" % max(stack_top - r[6] for r in rows))
 
+# ---- the 802.15.4 transmit power rule: observe by default, apply when the host says (0xFFF4's transmit part) -------
+FLAGS2_ZTXPWR = 1 << 9
+CMD_GO, CMD_ZTXPWR = 0x21, 0x55
+PFULL_BUILTIN = 0x7FFF
+
+def rxcal(s, dev, params=b""):
+    """vendor command 0xFFF4 inside the image: -> (status, reply bytes)"""
+    a = s.sym["gBuf"]
+    for i, b in enumerate(params): s.st(a + i, 1, b)
+    st = call(s, dev, "bench_rxcal", len(params))
+    n = st["ret"] >> 8
+    return st["ret"] & 0xFF, bytes(s.ld(a + 512 + i, 1) for i in range(n))
+
+def tx_part(r):
+    """the reply's transmit part: (version, mode, state, P_full x10, frames, would, applied, would_db)"""
+    assert len(r) == 55, len(r)
+    return struct.unpack("<BBBhIIII", r[34:55])
+
+def block23():
+    """the receive block at its built-in values (rxcal.c RXCAL_DEFAULT)"""
+    return struct.pack("<BBhhhh11bbb", 1, 40, -256, -37 * 256, 127 * 256, 0, *([0] * 11), -66, -68)
+
+def main_ztx(elf):
+    """An image with the transmit scale (FLAGS2 [9]): the rule observes until the host sets APPLY, then the GO word and
+    the ACK table carry its attenuation; P_full from the host moves it dB for dB; back to observe = full scale again."""
+    rows.clear()
+    dev = Dev()
+    dev.zthread = False
+    dev.flags2 = FLAGS2_ZTXPWR
+    s = Sim(elf, mmio=dev)
+    assert call(s, dev, "bench_init")["ret"] == 1
+    path(s, dev, "init", 0)
+    tid = iter(range(1, 15))
+    def req(*fr, what):
+        dev.smbx_rx += hdlc(spinel(next(tid), *fr))
+        return path(s, dev, what, IRQ_SRX)
+    for fr in ((CMD_RESET,), (CMD_SET, P_PHY_EN, b"\x01"), (CMD_SET, P_PANID, struct.pack("<H", 0x1234)),
+               (CMD_SET, P_CHAN, b"\x0d"), (CMD_SET, P_RAW_EN, b"\x01")):
+        req(*fr, what="setup")
+    st, r = rxcal(s, dev)
+    v = tx_part(r)
+    assert st == 0 and v[0] == 1 and v[1] == 0 and v[2] == 1 and v[3] == 195, ("observe by default, built-in 19.5", v)
+    acks = [w for w in dev.cmds if w >> 24 == CMD_ZTXPWR]
+    assert len(acks) == 64 and all((w >> 8) & 0xFF == 0 for w in acks), ("observe: ACK table at full scale", acks[:4])
+    # the peer 0x5400 heard at RSSI code 40 on channel 13 (about -54 dBm: inside the rule's range)
+    mpdu = struct.pack("<HBHHH", 0x8841, 1, 0x1234, 0xFFFF, 0x5400) + bytes(10)
+    psdu = mpdu + ieee_fcs(mpdu)
+    dev.ring.append((psdu, len(psdu) | 0x80 | 40 << 8 | 2 << 20 | 17 << 24, dev.base))
+    path(s, dev, "frame from the peer", IRQ_RX)
+    def tx(what):
+        mpdu = struct.pack("<HBHHH", 0x8861, 9, 0x1234, 0x5400, 0x5401) + bytes(10)
+        psdu = mpdu + ieee_fcs(mpdu)
+        pl = struct.pack("<H", len(psdu)) + psdu + bytes([13, 4, 3, 1, 0, 0, 0]) + bytes(8) + bytes([13, 0x7F])
+        dev.cmds.clear()
+        req(CMD_SET, P_STREAM_RAW, pl, what=what)
+        go = [w for w in dev.cmds if w >> 24 == CMD_GO]
+        assert go, what
+        last_acks[:] = [(w >> 8) & 0xFF for w in dev.cmds if w >> 24 == CMD_ZTXPWR]
+        dev.ev.append(60 << 26 | 2 << 24 | 0 << 16 | 9 << 8)
+        path(s, dev, what + ": result", IRQ_EV)
+        return (go[-1] >> 16) & 0x3F
+    last_acks = []
+    att = tx("observe: unicast to the peer")
+    v = tx_part(rxcal(s, dev)[1])
+    assert att == 0 and v[4] == 1 and v[5] == 1 and v[6] == 0, ("observe sends full scale, counts", att, v)
+    would = v[7]
+    # the host-side rule on the peer's RSSI as the radio holds it: P_full + rssi - P_peer - target
+    rq4 = s.ld(s.sym["ztx_peers"] + 10, 2); rq4 -= (rq4 & 0x8000) << 1                # int16
+    want = max(0, min(24, (195 * 16 + rq4 * 10 - (20 + (-70)) * 160 + 80) // 160))
+    assert would == want, ("the rule disagrees with the host's", would, want, rq4 / 16)
+    assert 3 <= would <= 20, ("the bench's peer should sit inside the rule's range", would, rq4 / 16)
+    # APPLY with the built-in P_full: the same attenuation goes on the air, and the ACK table is rewritten at once
+    st, r = rxcal(s, dev, block23() + struct.pack("<Bh", 1, PFULL_BUILTIN))
+    v = tx_part(r)
+    assert st == 0 and v[1] == 1 and v[2] == 3, v
+    att_apply = tx("apply: unicast to the peer")
+    acks = list(last_acks)
+    assert att_apply == would, (att_apply, would)
+    assert len(acks) == 64 and any(acks) and acks == sorted(acks), ("apply: the ACK table carries the rule", acks)
+    # P_full from the host, 3 dB lower: 3 dB less attenuation
+    st, r = rxcal(s, dev, block23() + struct.pack("<Bh", 1, 165))
+    v = tx_part(r)
+    assert st == 0 and v[2] == 7 and v[3] == 165, v
+    att_low = tx("apply, P_full 16.5 dBm: unicast")
+    assert att_low == would - 3, (att_low, would)
+    assert len(last_acks) == 64 and all(max(0, a - 3) <= b <= a for a, b in zip(acks, last_acks)), last_acks
+    # out of range, or an unknown mode bit: refused, nothing changes
+    assert rxcal(s, dev, block23() + struct.pack("<Bh", 2, 165))[0] == 0x12
+    assert rxcal(s, dev, block23() + struct.pack("<Bh", 1, 401))[0] == 0x12
+    # a 23-byte set (a host that knows only the receive block) keeps the mode and P_full
+    v = tx_part(rxcal(s, dev, block23())[1])
+    assert v[1] == 1 and v[3] == 165, v
+    # back to observe: full scale again
+    rxcal(s, dev, block23() + struct.pack("<Bh", 0, 165))
+    att_obs = tx("observe again: unicast")
+    assert last_acks == [0] * 64, last_acks
+    v = tx_part(rxcal(s, dev)[1])
+    assert att_obs == 0 and v[4] == 4 and v[5] == 4 and v[6] == 2, (att_obs, v)
+    # defaults (0xFF): observe, built-in P_full
+    v = tx_part(rxcal(s, dev, b"\xff")[1])
+    assert v[1] == 0 and v[3] == 195 and not v[2] & 4, v
+    print("transmit power rule: observe -> full scale (would %d dB), apply -> %d dB, P_full -3 dB -> %d dB, observe -> 0; "
+          "ACK table: %d entries rewritten on apply (first nonzero entry %s); 23-byte set keeps the mode; defaults observe"
+          % (would, att_apply, att_low, len(acks), next((k for k, a in enumerate(acks) if a), None)))
+
 if __name__ == "__main__":
     main(sys.argv[1])
     print("\n-- with the Thread block (CAPS [7]): security in the radio, Enhanced-ACK hold --")
     main(sys.argv[1], zthread=True)
+    print("\n-- with the transmit scale (FLAGS2 [9]): the power rule's two modes --")
+    main_ztx(sys.argv[1])

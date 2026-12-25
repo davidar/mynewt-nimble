@@ -7,11 +7,18 @@
 
 #define RXCAL_DEFAULT { \
     .flags = MG_RXCAL_FOLLOW_HW, .ref_gain = 40, .gain_q8 = -256, .delta_min_q8 = -37 * 256, \
-    .delta_max_q8 = 127 * 256, .zoff_q8 = 0, .zch = {0}, .floor_dbm = -66, .sens_dbm = -68 }
+    .delta_max_q8 = 127 * 256, .zoff_q8 = 0, .zch = {0}, .floor_dbm = -66, .sens_dbm = -68, \
+    .tx_mode = 0, .p_full_x10 = MG_RXCAL_PFULL_BUILTIN }
 
 /* ref_gain 40, -1 dB per gain step: the noise figure at the built-in scales' gain falls about dB for dB as the gain
  * rises, down to the chip's own figure (37 dB below it); floor -66 dBm and sensitivity 2 dB below it on channel 13 */
 struct mg_rxcal g_mg_rxcal = RXCAL_DEFAULT;
+struct mg_ztx_count g_mg_ztx;
+
+int32_t mg_rxcal_p_full_x10(void)
+{
+    return g_mg_rxcal.p_full_x10 == MG_RXCAL_PFULL_BUILTIN ? MG_ZTX_FULL_DEFAULT_DBM_X10 : g_mg_rxcal.p_full_x10;
+}
 
 static int8_t hw_present = -1;              /* page 9 identified: -1 not yet looked */
 
@@ -64,6 +71,7 @@ int mg_rxcal_floor_dbm(void) { return dbm_plus(g_mg_rxcal.floor_dbm, mg_rxcal_de
 
 static int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | p[1] << 8); }
 static void put16(uint8_t *p, int32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { for (unsigned k = 0; k < 4; k++) p[k] = (uint8_t)(v >> (8 * k)); }
 
 /* the block in the set command's layout (23 bytes) */
 static void block_bytes(const struct mg_rxcal *c, uint8_t *p)
@@ -87,7 +95,12 @@ static void block_bytes(const struct mg_rxcal *c, uint8_t *p)
  * (int8, -32..32, channels 11-21), [21] floor dBm, [22] sensitivity dBm (int8, -127..0). Anything else, or a value out
  * of range: 0x12, nothing changes. Return parameters (34 bytes): [0] version, [1..23] the block as stored, [24] the
  * gateware's gain register ([7] valid, [6:0] gain; 0 = none), [25] the live gain in use (0xFF = unknown: delta 0),
- * [26..27] delta_q8 now (int16 LE), [28] sensitivity now, [29] channel-13 floor now (dBm), [30..33] sets (uint32 LE). */
+ * [26..27] delta_q8 now (int16 LE), [28] sensitivity now, [29] channel-13 floor now (dBm), [30..33] sets (uint32 LE).
+ * A 26-byte set is the block followed by the transmit power rule's inputs: [23] tx_mode (bit 0 APPLY, others 0),
+ * [24..25] p_full_x10 (int16 LE, -100..400, or 0x7FFF = built-in). The tx part of the reply follows the 34 bytes
+ * above, so a host that reads only those still works: [34] tx part version, [35] tx_mode as stored, [36] state
+ * (MG_ZTXC_*), [37..38] P_full in use x10 (int16 LE), [39..42] frames through the rule, [43..46] frames it would
+ * attenuate, [47..50] frames it attenuated, [51..54] sum of the would-be attenuation, dB (uint32 LE each). */
 uint8_t mg_rxcal_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *out_len)
 {
     uint8_t status = 0;
@@ -96,7 +109,7 @@ uint8_t mg_rxcal_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *o
         g_mg_rxcal = (struct mg_rxcal)RXCAL_DEFAULT;
         g_mg_rxcal.sets = sets + 1;
         g_mg_rxcal.seq = seq + 1;
-    } else if (len == MG_RXCAL_SET_LEN) {
+    } else if (len == MG_RXCAL_SET_LEN || len == MG_RXCAL_SET_LEN_TX) {
         struct mg_rxcal c = g_mg_rxcal;
         c.flags = in[0];
         c.ref_gain = in[1];
@@ -113,6 +126,13 @@ uint8_t mg_rxcal_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *o
         c.floor_dbm = (int8_t)in[21];
         c.sens_dbm = (int8_t)in[22];
         ok = ok && c.floor_dbm <= 0 && c.floor_dbm >= -127 && c.sens_dbm <= 0 && c.sens_dbm >= -127;
+        if (len == MG_RXCAL_SET_LEN_TX) {
+            c.tx_mode = in[23];
+            c.p_full_x10 = le16(&in[24]);
+            ok = ok && (c.tx_mode & ~MG_RXCAL_TX_APPLY) == 0 &&
+                 (c.p_full_x10 == MG_RXCAL_PFULL_BUILTIN ||
+                  (c.p_full_x10 >= MG_RXCAL_PFULL_MIN_X10 && c.p_full_x10 <= MG_RXCAL_PFULL_MAX_X10));
+        }
         if (ok) {
             c.sets++;
             c.seq++;
@@ -131,9 +151,17 @@ uint8_t mg_rxcal_vs_cmd(const uint8_t *in, uint8_t len, uint8_t *out, uint8_t *o
     put16(&out[26], mg_rxcal_delta_q8());
     out[28] = (uint8_t)(int8_t)mg_rxcal_sens_dbm();
     out[29] = (uint8_t)(int8_t)mg_rxcal_floor_dbm();
-    for (unsigned k = 0; k < 4; k++) {
-        out[30 + k] = (uint8_t)(g_mg_rxcal.sets >> (8 * k));
-    }
+    put32(&out[30], g_mg_rxcal.sets);
+    out[34] = MG_RXCAL_TX_VERSION;
+    out[35] = g_mg_rxcal.tx_mode;
+    out[36] = (uint8_t)((g_mg_ztx.active ? MG_ZTXC_ACTIVE : 0) |
+                        (g_mg_ztx.active && mg_rxcal_tx_apply() ? MG_ZTXC_APPLYING : 0) |
+                        (g_mg_rxcal.p_full_x10 != MG_RXCAL_PFULL_BUILTIN ? MG_ZTXC_PFULL_HOST : 0));
+    put16(&out[37], mg_rxcal_p_full_x10());
+    put32(&out[39], g_mg_ztx.frames);
+    put32(&out[43], g_mg_ztx.would);
+    put32(&out[47], g_mg_ztx.applied);
+    put32(&out[51], g_mg_ztx.would_db);
     *out_len = MG_RXCAL_REPLY_LEN;
     return status;
 }

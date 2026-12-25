@@ -82,8 +82,9 @@ static uint8_t tx_psdu[OT_RADIO_FRAME_MAX_SIZE], rx_psdu[OT_RADIO_FRAME_MAX_SIZE
 static otRadioState state = OT_RADIO_STATE_DISABLED;
 static uint8_t channel = CH_FIRST;
 static bool promisc, src_enabled;
-/* OpenThread's transmit power: the ceiling; the default is full scale (ceil(P_full) dBm: no attenuation) */
+/* OpenThread's transmit power: a ceiling once OpenThread sets one (tx_power_set); until then full scale */
 static int8_t tx_power = (MG_ZTX_FULL_DEFAULT_DBM_X10 + 9) / 10, cca_thresh = -75;
+static bool tx_power_set;
 static uint16_t pan = 0xFFFF, short_addr = 0xFFFE;
 static uint8_t ext_addr[8];           /* as OpenThread gives it: m8[0] is the first byte on air */
 static uint16_t src_short[SRC_ENTRIES + 1];
@@ -271,13 +272,19 @@ static bool mhr_parse(const uint8_t *f, unsigned len, struct mhr *h)
  * frame) gets att = clamp(P_full + rssi - P_peer - target, 0, floor), rounded to the nearest dB, with P_peer the
  * unknown peer's assumed +20 dBm; broadcast, a retransmission, a stale peer or a peer under a NO_ACK penalty go at
  * full scale; a NO_ACK after an attenuated attempt holds that peer at full scale for MG_ZTX_PENALTY_S. OpenThread's
- * own power is a ceiling on top (att >= P_full - power). Automatic ACKs: the gateware's 64-entry table by the acked
- * frame's RSSI code, computed with P_peer at each entry's lowest code. All of it only with the transmit scale in the
- * image; otherwise every frame goes at full scale as before. */
+ * own power, once it sets one, is a ceiling on top (att >= P_full - power). Automatic ACKs: the gateware's 64-entry
+ * table by the acked frame's RSSI code, computed with P_peer at each entry's lowest code. All of it only with the
+ * transmit scale in the image; otherwise every frame goes at full scale as before.
+ *
+ * The host's two inputs come with the receive calibration block (sdrsoc/rxcal.h, vendor command 0xFFF4): P_full (its
+ * measured figure on this receiver's scale; the built-in assumption until it sends one) and the mode. The default mode
+ * OBSERVES: the rule runs and counts (g_mg_ztx) but frames and the ACK table carry only OpenThread's ceiling; APPLY puts
+ * the rule's attenuation on the air. A host-side RCP's `observe` / `on` are the same two behaviours. */
 #define ZTX_PEERS 8
 static struct ztx_peer { uint8_t mode, addr[8]; int16_t rssi_q4; uint32_t t_s, pen_s; } ztx_peers[ZTX_PEERS];
 static bool ztx_hw;
-static struct { uint8_t ch, cap; int32_t z_q8; bool valid; } ztx_tab_last;
+static struct { uint8_t ch, cap, apply; int32_t z_q8, p_full; bool valid; } ztx_tab_last;
+static uint32_t ztx_seq_seen;        /* g_mg_rxcal.seq the ACK table was last checked at */
 
 static uint32_t now_s(void) { return (uint32_t)(otrcp_clk64() / 1000000u); }
 static int32_t fdiv(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }   /* floor, b > 0 */
@@ -285,16 +292,20 @@ static int32_t fdiv(int32_t a, int32_t b) { return a >= 0 ? a / b : -((-a + b - 
 /* the rule at a peer RSSI (1/16 dB), in whole dB */
 static unsigned ztx_rule(int32_t rssi_q4)
 {
-    int32_t x160 = MG_ZTX_FULL_DEFAULT_DBM_X10 * 16 + rssi_q4 * 10 -
-                   ((int32_t)MG_ZTX_PEER_DBM + (int32_t)MG_ZTX_TARGET_DBM_NEG) * 160;
+    /* P_full + rssi - P_peer - target, target = -MG_ZTX_TARGET_DBM_NEG: x 160 (P_full is x 10, rssi x 16) */
+    int32_t x160 = mg_rxcal_p_full_x10() * 16 + rssi_q4 * 10 -
+                   ((int32_t)MG_ZTX_PEER_DBM - (int32_t)MG_ZTX_TARGET_DBM_NEG) * 160;
     int32_t a = fdiv(x160 + 80, 160);
     return (unsigned)(a < 0 ? 0 : a > (int32_t)MG_ZTX_FLOOR_DB ? (int32_t)MG_ZTX_FLOOR_DB : a);
 }
 
-/* OpenThread's ceiling as an attenuation: ceil(P_full - power) */
+/* OpenThread's ceiling as an attenuation: ceil(P_full - power); 0 until OpenThread sets a power */
 static unsigned ztx_cap(void)
 {
-    int32_t a = -fdiv(-(MG_ZTX_FULL_DEFAULT_DBM_X10 - 10 * (int32_t)tx_power), 10);
+    if (!tx_power_set) {
+        return 0;
+    }
+    int32_t a = -fdiv(-(mg_rxcal_p_full_x10() - 10 * (int32_t)tx_power), 10);
     return (unsigned)(a < 0 ? 0 : a > (int32_t)MG_ZTX_ATT_MAX ? (int32_t)MG_ZTX_ATT_MAX : a);
 }
 
@@ -352,6 +363,17 @@ static unsigned ztx_for_tx(const otRadioFrame *f)
             att = ztx_rule(e->rssi_q4);
         }
     }
+    g_mg_ztx.frames++;
+    if (att) {
+        g_mg_ztx.would++;
+        g_mg_ztx.would_db += att;
+    }
+    if (!mg_rxcal_tx_apply()) {
+        att = 0;                              /* observe: counted above, not sent */
+    } else if (att) {
+        g_mg_ztx.applied++;
+    }
+    otrcp_stats.tx_att_rule = (uint8_t)att;
     unsigned cap = ztx_cap();
     att = att > cap ? att : cap;
     otrcp_stats.tx_att_last = (uint8_t)att;
@@ -377,19 +399,23 @@ static void ztx_ack_table(uint8_t ch)
     if (!ztx_hw) {
         return;
     }
-    int32_t z = mg_rxcal_z_q8(ch);
-    unsigned cap = ztx_cap();
-    if (ztx_tab_last.valid && ztx_tab_last.ch == ch && ztx_tab_last.z_q8 == z && ztx_tab_last.cap == cap) {
+    ztx_seq_seen = g_mg_rxcal.seq;
+    int32_t z = mg_rxcal_z_q8(ch), pf = mg_rxcal_p_full_x10();
+    unsigned cap = ztx_cap(), apply = mg_rxcal_tx_apply() ? 1u : 0u;
+    if (ztx_tab_last.valid && ztx_tab_last.cap == cap && ztx_tab_last.apply == apply &&
+        (!apply || (ztx_tab_last.ch == ch && ztx_tab_last.z_q8 == z && ztx_tab_last.p_full == pf))) {
         return;
     }
     for (unsigned k = 0; k < MG_ZTX_LUT_N; k++) {
-        unsigned a = ztx_rule(code_dbm_z(k << MG_ZTX_LUT_SHIFT, ch, z) * 16);
+        unsigned a = apply ? ztx_rule(code_dbm_z(k << MG_ZTX_LUT_SHIFT, ch, z) * 16) : 0u;   /* observe: the ceiling only */
         a = a > cap ? a : cap;
         cmd((MG_ZTX_CMD_ZTXPWR << 24) | (a << 8) | k);
     }
     ztx_tab_last.ch = ch;
     ztx_tab_last.z_q8 = z;
     ztx_tab_last.cap = (uint8_t)cap;
+    ztx_tab_last.apply = (uint8_t)apply;
+    ztx_tab_last.p_full = pf;
     ztx_tab_last.valid = true;
     otrcp_stats.ztx_tables++;
 }
@@ -768,6 +794,7 @@ void otrcp_radio_init(void)
     sof_latency = (flags2 & MG_OTR_FLAGS2_ZFOLD) ? MG_OTR_SOF_LATENCY_ZFOLD : MG_OTR_SOF_LATENCY_CHAN;
     zt_on = (mg_rd(MG_X_OTR_CAPS) & MG_OTR_CAP_ZTHREAD) != 0;
     ztx_hw = (flags2 & MG_ZTX_FLAGS2_ZTXPWR) != 0;
+    g_mg_ztx.active = ztx_hw;
     gps_extra = (flags2 & MG_GPSCAR_FLAGS2) ? MG_GPSCAR_LATENCY : 0;
     ztx_tab_last.valid = false;
     lut_last.ch = 0xFF;
@@ -1056,6 +1083,7 @@ otError otPlatRadioSetTransmitPower(otInstance *aInstance, int8_t aPower)
 {
     (void)aInstance;
     tx_power = aPower;                        /* the ceiling: att >= P_full - power on an image with the transmit scale */
+    tx_power_set = true;
     return OT_ERROR_NONE;
 }
 otError otPlatRadioGetCcaEnergyDetectThreshold(otInstance *aInstance, int8_t *aThreshold)
@@ -1792,6 +1820,9 @@ void otrcp_radio_process(otInstance *aInstance)
     /* frames first (an ACK captured before its result word completes TxDone with the real ACK bytes) */
     for (int k = 0; k < 4 && (mg_rd(MG_X_OTR_RX_STAT) & MG_OTR_RXS_READY); k++) {
         rx_one(aInstance);
+    }
+    if (ztx_hw && g_mg_rxcal.seq != ztx_seq_seen && channel >= CH_FIRST) {
+        ztx_ack_table(channel);              /* the host changed the mode, P_full or the scale: the ACKs follow now */
     }
     uint32_t w;
     while ((w = mg_rd(MG_X_OTR_EV_POP)) != 0) {  /* one place pops the event FIFO; dispatch by source */

@@ -41,6 +41,7 @@ struct otrcp_stats {
     /* transmit power (on images with the 802.15.4 transmit scale) */
     uint32_t tx_att_penalty, ztx_tables;
     uint8_t tx_att_last;              /* dB below full scale of the last transmission */
+    uint8_t tx_att_rule;              /* ... of which the rule's (0 when it observes; rxcal.h g_mg_ztx counts) */
     /* the Thread block (CAPS ZTHREAD) */
     uint32_t zt_tx, zt_late, zt_no_samples, tx_secured, tx_sec_refused, tx_csl_ie;
     uint32_t enh_sent, enh_refused, enh_unmatched, enh_hold_full;

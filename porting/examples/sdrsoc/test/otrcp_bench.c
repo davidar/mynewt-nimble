@@ -8,6 +8,7 @@
 #include "nimble/nimble_npl.h"
 #include "sdrsoc/arch.h"
 #include "otrcp.h"
+#include "sdrsoc/rxcal.h"
 
 static struct ble_npl_eventq q;
 void ble_ll_event_add(struct ble_npl_event *ev) { ble_npl_eventq_put(&q, ev); }
@@ -28,7 +29,14 @@ int bench_run_one(void)
     ble_npl_event_run(ev);
     return 1;
 }
+/* vendor command 0xFFF4 as the HCI transport hands it over: parameters at gBuf[0..n), reply at gBuf[512..);
+ * returns status | reply length << 8 */
+int bench_rxcal(int n)
+{
+    uint8_t len = 0, st = mg_rxcal_vs_cmd(gBuf, (uint8_t)n, &gBuf[512], &len);
+    return st | len << 8;
+}
 void mg_ext_isr(void) {}
 /* referenced from main so --gc-sections keeps the entry points the ISS calls by name */
-void *volatile bench_keep[] = {bench_init, bench_isr, bench_timer_isr, bench_run_one, gBuf};
+void *volatile bench_keep[] = {bench_init, bench_isr, bench_timer_isr, bench_run_one, bench_rxcal, gBuf};
 int main(void) { return bench_keep[0] != 0; }

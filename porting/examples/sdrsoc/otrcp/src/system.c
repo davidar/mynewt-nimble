@@ -110,6 +110,12 @@ static void stats_at_exit(void)
             "floor %d dBm | cca code %u (%d dBm)\n", g_mg_rxcal.sets, g_mg_rxcal.ref_gain, mg_rxcal_live_gain(),
             mg_rxcal_delta_q8() / 256.0, g_mg_rxcal.zoff_q8 / 256.0, mg_rxcal_sens_dbm(), mg_rxcal_floor_dbm(), c->cca_code,
             c->cca_dbm);
+    fprintf(stderr, "otrcp: tx power rule: %s, %s, P_full %.1f dBm (%s) | frames %u would attenuate %u (mean %.1f dB) "
+            "attenuated %u | last %u dB (rule %u) penalties %u ack tables %u\n",
+            g_mg_ztx.active ? "active" : "inactive (no transmit scale)", mg_rxcal_tx_apply() ? "apply" : "observe",
+            mg_rxcal_p_full_x10() / 10.0, g_mg_rxcal.p_full_x10 == MG_RXCAL_PFULL_BUILTIN ? "built-in" : "host",
+            g_mg_ztx.frames, g_mg_ztx.would, g_mg_ztx.would ? (double)g_mg_ztx.would_db / g_mg_ztx.would : 0.0,
+            g_mg_ztx.applied, c->tx_att_last, c->tx_att_rule, c->tx_att_penalty, c->ztx_tables);
     fprintf(stderr, "otrcp: rx stamps: SOF latency %u samples (%s), last frame's end of SFD at timer %u us, "
             "radio clock %llu us\n", c->sof_latency, c->sof_latency == MG_OTR_SOF_LATENCY_ZFOLD ? "folded receiver" : "channeliser",
             c->rx_last_tmr, (unsigned long long)c->rx_last_ts);

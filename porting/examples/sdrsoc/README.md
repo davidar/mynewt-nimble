@@ -447,7 +447,10 @@ defaults. 23 bytes set the block:
 | 10..20 | `zch`, int8 per channel 11-21, -32..32 |
 | 21, 22 | floor, sensitivity, dBm (int8, -127..0) |
 
-Anything else, or a value out of range, answers 0x12 and changes nothing. Command Complete returns 34 bytes:
+A 26-byte set is the block followed by the 802.15.4 transmit power rule's inputs (below): byte 23 `tx_mode` (bit 0
+`APPLY`, the others 0) and bytes 24..25 `p_full_x10` (int16 LE, -100..400, or 0x7FFF for the built-in figure). A
+23-byte set leaves those two as they are. Anything else, or a value out of range, answers 0x12 and changes nothing.
+Command Complete returns 55 bytes, the first 34 being what firmware before the transmit part returned:
 
 | bytes | field |
 |---|---|
@@ -458,10 +461,23 @@ Anything else, or a value out of range, answers 0x12 and changes nothing. Comman
 | 26..27 | the motion now, dB x 256, int16 LE |
 | 28, 29 | sensitivity and channel-13 floor now, dBm (int8) |
 | 30..33 | accepted sets since boot, uint32 LE |
+| 34 | version of the transmit part (1) |
+| 35 | `tx_mode` as stored |
+| 36 | state: bit 0 the rule runs (the 802.15.4 radio port is up on an image with the transmit scale), bit 1 it acts, bit 2 `P_full` came from the host |
+| 37..38 | `P_full` in use, dBm x 10, int16 LE |
+| 39..54 | uint32 LE each: transmissions through the rule, those it would attenuate, those it attenuated, the sum of the would-be attenuation in dB |
 
 A host sends the block whenever its own calibration or the gain changes; the gain register covers the moves in
 between. `make smoke` checks the command, `make txpwr-test` (T10) the BLE line's motion, and the native 802.15.4 model
 has `MG_Z_RXGAIN=g[,ms,g2]` to drive the gain register.
+
+**The 802.15.4 transmit power rule** (`otrcp/src/radio.c`, on an image with the 802.15.4 transmit scale) attenuates a
+unicast to a peer heard recently by `clamp(P_full + rssi(peer) - P_peer - target, 0, floor)` dB, rounded to the nearest
+dB, and fills the gateware's automatic-ACK table the same way. `P_full` is the full-scale output referred to this
+receiver's RSSI scale, so it travels with the block that defines that scale: the host's measured figure once it sends
+one, else the built-in assumption. `tx_mode` without `APPLY` (the default, and after `0xFF`) makes the rule OBSERVE:
+it computes and counts every decision, but frames and ACKs go at full scale. OpenThread's own transmit power, once
+OpenThread sets one, is a ceiling in both modes. `make otrcp-bench` checks both modes against the host's formula.
 
 ## Radio-away notice
 
